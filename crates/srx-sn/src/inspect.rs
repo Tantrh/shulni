@@ -990,11 +990,19 @@ fn apply_non_fmt_mechanical(
 pub fn render_fix_plan_json(file: &str, items: &[RepairItem]) -> String {
     let mut auto_fixable_count = 0usize;
     let mut human_approval_count = 0usize;
+    // Never publish a partial repair or let a client apply the redaction marker.
+    // Keep the original plan intact for local application.
+    let mut withheld = Vec::with_capacity(items.len());
     for item in items {
-        if item.fix_kind.auto_fixable() {
+        let redact = item
+            .edits
+            .iter()
+            .any(|e| scrub_secret_text(&e.replacement) != e.replacement);
+        withheld.push(redact);
+        if !redact && item.fix_kind.auto_fixable() {
             auto_fixable_count += 1;
         }
-        if item.fix_kind.requires_human_approval() {
+        if redact || item.fix_kind.requires_human_approval() {
             human_approval_count += 1;
         }
     }
@@ -1010,13 +1018,25 @@ pub fn render_fix_plan_json(file: &str, items: &[RepairItem]) -> String {
         "{{\"schema_version\":1,\"abi_version\":1,\"file\":\"{}\",\"status\":\"{status}\",\"auto_fixable_count\":{auto_fixable_count},\"human_approval_count\":{human_approval_count},\"repairs\":[",
         json_scrub_escape(file)
     );
-    for (idx, item) in items.iter().enumerate() {
+    for (idx, (item, redact)) in items.iter().zip(withheld).enumerate() {
         if idx > 0 {
             out.push(',');
         }
-        let auto_fixable = item.fix_kind.auto_fixable();
-        let requires_human_approval = item.fix_kind.requires_human_approval();
-        let safe_msg = scrub_secret_text(&item.message);
+        let auto_fixable = !redact && item.fix_kind.auto_fixable();
+        let requires_human_approval = redact || item.fix_kind.requires_human_approval();
+        let (action, msg, edits) = if redact {
+            (
+                "manual_review",
+                "Replacement withheld [REDACTED:K-INV-12]. Review the source locally.",
+                &[][..],
+            )
+        } else {
+            (
+                item.action.as_str(),
+                item.message.as_str(),
+                item.edits.as_slice(),
+            )
+        };
         let _ = write!(
             out,
             "{{\"code\":\"{}\",\"line\":{},\"col\":{},\"fn\":\"{}\",\"handle\":\"{}\",\"fix_kind\":\"{}\",\"action\":\"{}\",\"auto_fixable\":{auto_fixable},\"requires_human_approval\":{requires_human_approval},\"msg\":\"{}\",\"edits\":[",
@@ -1026,20 +1046,19 @@ pub fn render_fix_plan_json(file: &str, items: &[RepairItem]) -> String {
             json_scrub_escape(&item.fn_name),
             json_scrub_escape(&item.handle),
             item.fix_kind.as_str(),
-            json_scrub_escape(&item.action),
-            json_escape(&safe_msg)
+            json_scrub_escape(action),
+            json_scrub_escape(msg)
         );
-        for (eidx, edit) in item.edits.iter().enumerate() {
+        for (eidx, edit) in edits.iter().enumerate() {
             if eidx > 0 {
                 out.push(',');
             }
-            let safe_rep = scrub_secret_text(&edit.replacement);
             let _ = write!(
                 out,
                 "{{\"start_byte\":{},\"end_byte\":{},\"replacement\":\"{}\",\"applicability\":\"{}\"}}",
                 edit.start_byte,
                 edit.end_byte,
-                json_escape(&safe_rep),
+                json_escape(&edit.replacement),
                 json_scrub_escape(edit.applicability)
             );
         }
@@ -1126,6 +1145,25 @@ mod tests {
         let json = render_fix_plan_json("secret.sn", &items);
         assert!(json.contains("[REDACTED:K-INV-12]"));
         assert!(!json.contains("canary123456"));
+        assert!(json.contains("\"auto_fixable_count\":0,\"human_approval_count\":1"));
+        assert!(json.contains("\"auto_fixable\":false,\"requires_human_approval\":true"));
+        assert!(json.contains("\"edits\":[]"));
+        assert!(!json.contains("machine_applicable"));
+    }
+
+    #[test]
+    fn fix_plan_withholds_redacted_formatting_but_keeps_independent_edits() {
+        let src = "use sn_base::Handle\npub fn f() -> Str ! {} { \"SRX-SECRET:fake422\" }\n";
+        let plan = build_fix_plan("mixed.sn", src);
+        let json = render_fix_plan_json("mixed.sn", &plan);
+        assert!(!json.contains("fake422"));
+        assert!(json.contains("\"auto_fixable_count\":1,\"human_approval_count\":1"));
+        assert!(json.contains("\"code\":\"FMT_DRIFT\""));
+        assert!(json.contains("\"action\":\"manual_review\",\"auto_fixable\":false"));
+        assert!(json.contains("\"code\":\"MECH_BUILTIN_USE\""));
+        assert_eq!(json.matches("\"replacement\":").count(), 1);
+        assert!(json.contains("\"replacement\":\"\",\"applicability\":\"machine_applicable\""));
+        assert!(plan[0].edits[0].replacement.contains("fake422"));
     }
 
     #[test]

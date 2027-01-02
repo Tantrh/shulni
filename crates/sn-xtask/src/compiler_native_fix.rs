@@ -413,8 +413,16 @@ pub(crate) const FIX_AND_FMT_C_SRC: &str = concat!(
     "    if (!rs) { free(src); return 3; }\n",
     "    if (s0_fx_build_plan(src, len, rs, &cnt) < 0) { free(rs); free(src); return 3; }\n",
     "    for (i = 0; (size_t)i < cnt; ++i) {\n",
-    "        if (rs[i].auto_fixable) ++auto_cnt;\n",
-    "        if (rs[i].requires_human) ++human_cnt;\n",
+    "        S0FxRepair *r = &rs[i];\n",
+    "        const char *rep = r->rep_heap ? r->rep_heap : r->rep_static;\n",
+    "        /* A scrubbed replacement is not an edit. Keep local fix independent of JSON. */\n",
+    "        if (r->has_edit && (!rep || !s0_scrub_k_inv_12(rep, strlen(rep)))) {\n",
+    "            r->has_edit = 0; r->auto_fixable = 0; r->requires_human = 1;\n",
+    "            r->action = \"manual_review\";\n",
+    "            r->msg = \"Replacement withheld [REDACTED:K-INV-12]. Review the source locally.\";\n",
+    "        }\n",
+    "        if (r->auto_fixable) ++auto_cnt;\n",
+    "        if (r->requires_human) ++human_cnt;\n",
     "    }\n",
     "    memset(&out, 0, sizeof(out));\n",
     "    if (!s0_fx_puts(&out, \"{\\\"schema_version\\\":1,\\\"abi_version\\\":1,\\\"file\\\":\") ||\n",
@@ -443,7 +451,7 @@ pub(crate) const FIX_AND_FMT_C_SRC: &str = concat!(
     "            const char *rep = r->rep_heap ? r->rep_heap : (r->rep_static ? r->rep_static : \"\");\n",
     "            if (!s0_fx_puts(&out, \"{\\\"start_byte\\\":\") || !s0_fx_put_u64(&out, r->start_byte) ||\n",
     "                !s0_fx_puts(&out, \",\\\"end_byte\\\":\") || !s0_fx_put_u64(&out, r->end_byte) ||\n",
-    "                !s0_fx_puts(&out, \",\\\"replacement\\\":\") || !s0_fx_put_scrubbed_json(&out, rep) ||\n",
+    "                !s0_fx_puts(&out, \",\\\"replacement\\\":\") || !s0_fx_put_json_str(&out, rep, strlen(rep)) ||\n",
     "                !s0_fx_puts(&out, \",\\\"applicability\\\":\\\"machine_applicable\\\"}\")) { json_ok = 0; break; }\n",
     "        }\n",
     "        if (!s0_fx_puts(&out, \"]}\")) { json_ok = 0; break; }\n",
@@ -577,6 +585,30 @@ pub(crate) fn smoke_test_native_fix(bin_path: &Path) -> Result<(), String> {
                 "fix-plan dirty unexpected ({:?}): {plan_s}",
                 plan.status.code()
             ));
+        }
+        // #422: withhold the entire redacted edit, but keep independent safe edits.
+        let sensitive = tmp.join("redacted.sn");
+        for (prefix, auto_count) in [("", 0), ("use sn_base::Handle\n", 1)] {
+            let src = format!("{prefix}pub fn f() -> U32 ! {{}} {{ 1 }} // SRX-SECRET:fake422\n");
+            crate::write_atomic_nofollow(&sensitive, src.as_bytes())?;
+            let result = Command::new(bin_path)
+                .args(["fix-plan", "--json"])
+                .arg(&sensitive)
+                .output()
+                .map_err(|e| format!("Failed spawning fix-plan redaction check: {e}"))?;
+            let json = String::from_utf8_lossy(&result.stdout);
+            let human_count = 1 + usize::from(json.contains("\"code\":\"CHECK_ERR\""));
+            if !result.status.success()
+                || json.contains("fake422")
+                || !json.contains("\"code\":\"FMT_DRIFT\"")
+                || !json.contains("\"action\":\"manual_review\",\"auto_fixable\":false,\"requires_human_approval\":true")
+                || !json.contains(&format!("\"auto_fixable_count\":{auto_count},\"human_approval_count\":{human_count},"))
+                || json.matches("\"replacement\":").count() != auto_count
+                || json.matches("\"replacement\":\"\",\"applicability\":\"machine_applicable\"").count() != auto_count
+                || fs::read(&sensitive).map_err(|e| e.to_string())? != src.as_bytes()
+            {
+                return Err("fix-plan did not isolate redacted edits".to_owned());
+            }
         }
         let dry = Command::new(bin_path)
             .args(["fix", "--dry-run", "--json", &dirty_s])

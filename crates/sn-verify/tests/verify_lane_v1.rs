@@ -2283,8 +2283,8 @@ pub fn index_in_loop_with_forward(c: &mut Ctr, n: U64) -> U64 ! {} requires c.v 
 
 #[test]
 fn rfc_p3_transitive_opaque_secret_vacuous_requires_shrink_and_cache() -> Result<(), String> {
-    assert_eq!(sn_verify::cache::VERIFIER_VERSION, "sn-verify-v1.57");
-    assert_eq!(sn_verify::cache::VERIFIER_VERSION_V2, "sn-verify-v2.54");
+    assert_eq!(sn_verify::cache::VERIFIER_VERSION, "sn-verify-v1.58");
+    assert_eq!(sn_verify::cache::VERIFIER_VERSION_V2, "sn-verify-v2.55");
 
     let src = "\
 @trusted_extern
@@ -7679,6 +7679,38 @@ pub fn ok_u8_masked_shift(x: U8, s: U8) -> U8 ! {} requires (s & 255) == 7 requi
         let f = rep.find_fn(name).ok_or_else(|| format!("missing {name}"))?;
         assert_eq!(f.verdict, VerifyVerdict::Proved, "{name}: {f:#?}");
         assert!(!f.vacuous, "expected vacuous=false for {name}: {f:#?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn masked_shift_ignores_pre_fix_cached_proof() -> Result<(), String> {
+    let tmp = TempDir::new("masked-shift-cache")?;
+    let cfg = VerifyConfig {
+        cache_dir: Some(tmp.path.clone()),
+        ..VerifyConfig::default()
+    };
+    let src = "pub fn case_623(x: U8, s: U8) -> U8 ! {} requires (s & 255) == 8 requires (x << s) == 0 ensures result == 0 {\n    0\n}\n";
+    // Revision e10ea939 stored this proof before #419 changed mask refinement.
+    sn_verify::cache::store(
+        &tmp.path,
+        "3520333779ebf41364a74df41b6c5f02a3b6f70e9ad0ea1254974003f71db4a7",
+        &sn_verify::cache::CachedVerdict {
+            is_no_trap: false,
+            verdict: "proved".to_owned(),
+            proved: 1,
+            refuted: 0,
+            unknown: 0,
+            vacuous: false,
+            cex: String::new(),
+        },
+    )?;
+    for expected_hit in [false, true] {
+        let report = verify_source("case623.sn", src, &cfg).map_err(|d| format!("{d:?}"))?;
+        let rep = report.find_fn("case_623").ok_or("missing case_623")?;
+        assert_eq!(rep.cache_hit, expected_hit);
+        assert_eq!(rep.verdict, VerifyVerdict::Unknown);
+        assert!(rep.vacuous);
     }
     Ok(())
 }

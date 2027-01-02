@@ -716,4 +716,27 @@ pub(super) const FLAGSHIP_RECENT: &[GameNarrativeRecord] = &[
         "Check kata 53 in Compiler Studio",
         "cargo xtask learn start 53-beam-bounce-budget"
     ),
+    rec!(
+        "slagsort",
+        Flagship,
+        "Tower Disk Order Guard",
+        "Secrecy and ABI",
+        "Rejects out-of-order disk drops across three pillars and shifts with Slag Stack.",
+        "SN-P02",
+        "principles/secrecy.md",
+        "specs/sn.md",
+        "adr/0005-trinity-authority.md",
+        "crates/sn-verify/src/lib.rs",
+        "security",
+        "https://doi.org/10.1145/362375.362389",
+        "Lampson (1973)",
+        [
+            ("Drop guard", "Blocks zero or wider disk drops"),
+            ("Cycle step", "Tracks optimal Hanoi disk parity"),
+            ("Slag Stack", "Runs legal non-smallest disk move")
+        ],
+        "/learn/studio/",
+        "Check kata 54 in Compiler Studio",
+        "cargo xtask learn start 54-hanoi-move-legal"
+    ),
 ];

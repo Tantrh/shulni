@@ -106,3 +106,5 @@ kata: 52-tumbler-aligned-count|developer|beginner|rustc_test|main.rs|counts_tumb
 hint: 52-tumbler-aligned-count|Iterate pos.iter().filter(|&&p| p % 8 == 0).count().
 kata: 53-beam-bounce-budget|developer|beginner|rustc_test|main.rs|computes_remaining_beam_bounces_with_saturation|Compute Remaining Beam Bounces|Subtract bounces from max_bounces using saturating arithmetic so overshoot returns 0.
 hint: 53-beam-bounce-budget|Return max_bounces.saturating_sub(bounces).
+kata: 54-hanoi-move-legal|developer|beginner|rustc_test|main.rs|validates_hanoi_disk_drop_ordering_fail_closed|Validate Hanoi Disk Drop|Return true only when disk > 0 and dest_top is None or strictly larger than disk.
+hint: 54-hanoi-move-legal|Guard disk > 0 and check dest_top.is_none_or with disk < t.

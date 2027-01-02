@@ -1503,4 +1503,39 @@ mod tests {
         g.tick(1.0 / 60.0, act(IN_BOARD), &mut aud);
         assert_eq!(g.stage(), 1);
     }
+
+    #[test]
+    fn forge_sort_initializes_moves_slag_stack_mutates_and_renders() {
+        use crate::core::protocol::{GAME_ID_SORT, IN_BOARD, IN_RIGHT, IN_SWAP, InputState};
+        use crate::core::sim::FlagshipGame;
+        use crate::core::sort::SortGame;
+        let mut e = match FlagshipEngine::new(ShulniWorld, GAME_ID_SORT, 20_818, 960, 540, 0) {
+            Ok(x) => x,
+            Err(_) => panic!("sort init failed"),
+        };
+        assert_eq!(e.tick(16_667), RC_OK);
+        assert!(e.render().is_ok_and(|n| n > 1_000));
+        let mut g = SortGame::new(ShulniWorld, 20_818, 0, 0);
+        let mut aud = Vec::new();
+        let step = |g: &mut SortGame<ShulniWorld>, a: u32, aud: &mut Vec<u8>| {
+            g.tick(
+                1.0 / 60.0,
+                InputState {
+                    actions: a,
+                    ..InputState::default()
+                },
+                aud,
+            );
+            g.tick(1.0 / 60.0, InputState::default(), aud);
+        };
+        assert_eq!((g.disks(), g.peg_len(0), g.peg_top(0)), (3, 3, Some(1)));
+        step(&mut g, IN_SWAP, &mut aud);
+        step(&mut g, IN_RIGHT, &mut aud);
+        step(&mut g, IN_RIGHT, &mut aud);
+        step(&mut g, IN_SWAP, &mut aud);
+        assert_eq!((g.moves(), g.peg_top(2)), (1, Some(1)));
+        step(&mut g, IN_BOARD, &mut aud);
+        // Slag Stack runs the legal non-smallest move: disk 2 moves from peg 0 to peg 1.
+        assert!(g.mutator_used() && g.peg_top(1) == Some(2));
+    }
 }

@@ -375,7 +375,12 @@ pub(crate) fn mark_for_vars(module: &ModuleIr) -> ModuleIr {
     module
 }
 
+#[cfg(test)]
+std::thread_local! { static LITERAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn literal_expr_with(e: &Expr, allow_for_var: bool) -> bool {
+    #[cfg(test)]
+    LITERAL_VISITS.set(LITERAL_VISITS.get() + 1);
     match e {
         Expr::Int(..) => true,
         // A `for` variable with literal bounds (`srx_sn::mark_literal_for_vars`).
@@ -552,6 +557,14 @@ pub struct RelEnv {
     pub may_trap_consts: BTreeSet<String>,
     /// Names currently bound locally (params, `let`, `for`, `match`, `result`).
     pub shadowed_consts: BTreeSet<String>,
+}
+
+/// Facts that a parent arithmetic operation needs from each operand.
+/// The signedness fallback can differ from the promoted operation type.
+struct ArithmeticFacts {
+    ty: Option<IrTy>,
+    literal: bool,
+    signed: Option<bool>,
 }
 
 impl RelEnv {
@@ -984,6 +997,25 @@ impl RelEnv {
         expr: &Expr,
         consts: &BTreeMap<String, i128>,
     ) -> (Interval, Option<LinearForm>, bool) {
+        self.eval_interval_with_facts(expr, consts, &mut None)
+    }
+
+    fn operand_facts(&self, expr: &Expr, consts: &BTreeMap<String, i128>) -> ArithmeticFacts {
+        ArithmeticFacts {
+            ty: self.expr_int_ty(expr, consts),
+            literal: is_int_literal_expr(expr),
+            signed: self.expr_signedness(expr, consts),
+        }
+    }
+
+    /// Propagate facts up arithmetic trees in the same traversal as the interval.
+    /// Other operators retain their own type, refinement and short-circuit rules.
+    fn eval_interval_with_facts(
+        &self,
+        expr: &Expr,
+        consts: &BTreeMap<String, i128>,
+        facts: &mut Option<ArithmeticFacts>,
+    ) -> (Interval, Option<LinearForm>, bool) {
         match expr {
             Expr::Int(v, _) => (Interval::singleton(i128::from(*v)), None, false),
             Expr::Bool(b, _) => (Interval::singleton(i128::from(*b)), None, false),
@@ -1088,8 +1120,9 @@ impl RelEnv {
                 }
             }
             Expr::Bin { op, lhs, rhs, .. } => {
-                let (li, lf, l_traps) = self.eval_interval_checked(lhs, consts);
-                let (ri, rf, r_traps) = self.eval_interval_checked(rhs, consts);
+                let (mut left, mut right) = (None, None);
+                let (li, lf, l_traps) = self.eval_interval_with_facts(lhs, consts, &mut left);
+                let (ri, rf, r_traps) = self.eval_interval_with_facts(rhs, consts, &mut right);
                 let mut form = match op {
                     BinOp::Add => match (lf, rf) {
                         (Some(LinearForm::Alias(a)), Some(LinearForm::Alias(b))) => {
@@ -1114,15 +1147,19 @@ impl RelEnv {
                 let mut op_traps = false;
                 let mut iv = match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                        let op_signed = self
-                            .expr_int_ty(expr, consts)
-                            .map(|t| is_signed_int_ir_ty(&t))
-                            .or_else(|| {
-                                combine_signedness(
-                                    self.expr_signedness(lhs, consts),
-                                    self.expr_signedness(rhs, consts),
-                                )
-                            });
+                        let l = left.unwrap_or_else(|| self.operand_facts(lhs, consts));
+                        let r = right.unwrap_or_else(|| self.operand_facts(rhs, consts));
+                        let ty =
+                            l.ty.as_ref()
+                                .zip(r.ty.as_ref())
+                                .map(|(lt, rt)| arith_int_ty(lt, l.literal, rt, r.literal));
+                        let signed = combine_signedness(l.signed, r.signed);
+                        let op_signed = ty.as_ref().map(is_signed_int_ir_ty).or(signed);
+                        *facts = Some(ArithmeticFacts {
+                            ty,
+                            literal: l.literal && r.literal,
+                            signed,
+                        });
                         let (li_c, ri_c, both_fit) = self.cast_arith_operands(li, ri, op_signed);
                         if !both_fit {
                             form = None;
@@ -1335,14 +1372,7 @@ impl RelEnv {
                 }
                 if matches!(op, BinOp::Add)
                     && let Some(LinearForm::AddConst(p, k)) = &form
-                    && self.is_offset_wrap_free(
-                        p,
-                        *k,
-                        combine_signedness(
-                            self.expr_signedness(lhs, consts),
-                            self.expr_signedness(rhs, consts),
-                        ),
-                    )
+                    && self.is_offset_wrap_free(p, *k, facts.as_ref().and_then(|f| f.signed))
                 {
                     for ((a, b), &d) in &self.diffs {
                         if a == p
@@ -1391,21 +1421,15 @@ impl RelEnv {
                     }
                     _ => l_traps || r_traps,
                 };
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
-                    let ty_iv = self
-                        .expr_int_ty(expr, consts)
-                        .and_then(|t| Interval::from_ir_ty(&t))
-                        .unwrap_or_else(|| {
-                            match combine_signedness(
-                                self.expr_signedness(lhs, consts),
-                                self.expr_signedness(rhs, consts),
-                            ) {
-                                Some(true) => {
-                                    Interval::new(i128::from(i64::MIN), i128::from(i64::MAX))
-                                }
-                                Some(false) => Interval::new(0, i128::from(u64::MAX)),
-                                None => Interval::new(i128::from(i64::MIN), i128::from(u64::MAX)),
-                            }
+                if let Some(arith) = facts {
+                    let ty_iv = arith
+                        .ty
+                        .as_ref()
+                        .and_then(Interval::from_ir_ty)
+                        .unwrap_or_else(|| match arith.signed {
+                            Some(true) => Interval::new(i128::from(i64::MIN), i128::from(i64::MAX)),
+                            Some(false) => Interval::new(0, i128::from(u64::MAX)),
+                            None => Interval::new(i128::from(i64::MIN), i128::from(u64::MAX)),
                         });
                     let (clipped, trapped) = clip_trapping_interval(iv, ty_iv);
                     iv = clipped;
@@ -2633,6 +2657,61 @@ fn is_noop_bitand_mask(val_iv: Interval, mask_iv: Interval, out_bounds: Interval
 mod soundness_tests {
     use super::*;
     use srx_sn::frontend::Span;
+
+    #[test]
+    fn arithmetic_facts_match_recursive_queries_for_mixed_widths() {
+        let mut env = RelEnv::default();
+        env.set_ty_bound("x", Interval::new(0, 255));
+        env.set_ty_bound("y", Interval::new(-128, 127));
+        let sp = Span::single(1, 1);
+        let consts = BTreeMap::new();
+        let mut expr = Expr::Int(2, sp);
+        for (op, rhs) in [
+            (BinOp::Mul, Expr::Int(3, sp)),
+            (BinOp::Add, Expr::Ident("x".to_owned(), sp)),
+            (BinOp::Sub, Expr::Ident("y".to_owned(), sp)),
+            (BinOp::Add, Expr::Ident("unknown".to_owned(), sp)),
+        ] {
+            expr = Expr::Bin {
+                op,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+                span: sp,
+            };
+            let mut facts = None;
+            env.eval_interval_with_facts(&expr, &consts, &mut facts);
+            let Some(facts) = facts else {
+                panic!("missing arithmetic facts");
+            };
+            assert_eq!(facts.ty, env.expr_int_ty(&expr, &consts));
+            assert_eq!(facts.literal, is_int_literal_expr(&expr));
+            assert_eq!(facts.signed, env.expr_signedness(&expr, &consts));
+        }
+    }
+
+    #[test]
+    fn arithmetic_interval_classifies_each_literal_once() {
+        let mut env = RelEnv::default();
+        env.set_ty_bound("x", Interval::new(0, 255));
+        env.set_var("x", Interval::singleton(1), None);
+        let sp = Span::single(1, 1);
+        let mut expr = Expr::Ident("x".to_owned(), sp);
+        let additions = 24;
+        for _ in 0..additions {
+            expr = Expr::Bin {
+                op: BinOp::Add,
+                lhs: Box::new(expr),
+                rhs: Box::new(Expr::Int(1, sp)),
+                span: sp,
+            };
+        }
+        LITERAL_VISITS.set(0);
+        let (iv, _, traps) = env.eval_interval_checked(&expr, &BTreeMap::new());
+        assert_eq!(iv, Interval::singleton(25));
+        assert!(!traps);
+        let visits = LITERAL_VISITS.get();
+        assert!(visits <= additions + 1, "repeated literal checks: {visits}");
+    }
 
     #[test]
     fn iv_shl_does_not_unsoundly_wrap_high_bits() {

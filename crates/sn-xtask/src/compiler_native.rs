@@ -207,7 +207,10 @@ fn compute_native_stamp(repo_root: &Path, cc_bin: &str, c_std: CStd) -> Result<S
     Ok(crate::sha256::sha256_hex(preimage.as_bytes()))
 }
 
-fn smoke_test_pkg_lock_and_tamper(bin_path: &Path) -> Result<(), String> {
+fn smoke_test_pkg_lock_and_tamper(
+    bin_path: &Path,
+    oracle_bin: Option<&Path>,
+) -> Result<(), String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -242,6 +245,9 @@ fn smoke_test_pkg_lock_and_tamper(bin_path: &Path) -> Result<(), String> {
                 .args(["pkg-check", "--profile", "host", "--locked"])
                 .arg(&manifest),
             "native srx-sn pkg-check --locked smoke",
+        )?;
+        crate::compiler_native_depot::smoke_test_depot_roots(
+            bin_path, oracle_bin, &tmp, &manifest,
         )?;
         crate::write_atomic_nofollow(&helper_sn, b"pub fn one() -> U32 ! {} { 2 }\n")?;
         let drifted = Command::new(bin_path)
@@ -379,7 +385,7 @@ fn smoke_test_native_compiler(
             crate::verify::sanitize_stderr_snippet(&mcu_res.stderr)
         ));
     }
-    smoke_test_pkg_lock_and_tamper(bin_path)?;
+    smoke_test_pkg_lock_and_tamper(bin_path, oracle_bin)?;
     smoke_test_native_guide(repo_root, bin_path)?;
     smoke_test_native_inspect_wave(repo_root, bin_path)?;
     smoke_test_native_map_trap(bin_path, oracle_bin)?;

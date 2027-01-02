@@ -91,9 +91,48 @@ pub(crate) const DEPOT_C_SRC: &str = concat!(
     "    return 1;\n",
     "}\n",
     "\n",
+    "static int s0_fr_has_forbidden_text_chars(const uint8_t *s, size_t len, int allow_tab);\n",
+    "static int s0_decode_utf8(const unsigned char *s, size_t len, size_t pos, uint32_t *cp, size_t *step);\n",
+    "\n",
+    "static int s0_depot_space(uint32_t cp) {\n",
+    "    return cp == ' ' || cp == '\\t' || cp == '\\r' || cp == 0xA0u || cp == 0x1680u ||\n",
+    "           (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;\n",
+    "}\n",
+    "\n",
+    "/* Match depot::parse_depot_yaml_str and the root checks in parse_depot_index. */\n",
+    "static int s0_depot_valid_root(const char *s) {\n",
+    "    size_t len = strlen(s), start = len, end = 0u, i = 0u;\n",
+    "    /* The whole index already passed UTF-8 and control character validation. */\n",
+    "    while (i < len) {\n",
+    "        uint32_t cp = 0u;\n",
+    "        size_t step = 1u;\n",
+    "        s0_decode_utf8((const unsigned char *)s, len, i, &cp, &step);\n",
+    "        if (!s0_depot_space(cp)) {\n",
+    "            if (start == len) start = i;\n",
+    "            end = i + step;\n",
+    "        }\n",
+    "        i += step;\n",
+    "    }\n",
+    "    if (start >= end) return 0;\n",
+    "    if (s[start] == '\"') {\n",
+    "        if (end - start < 3u || s[end - 1u] != '\"') return 0;\n",
+    "        ++start; --end;\n",
+    "    }\n",
+    "    if (s[start] == '-') return 0;\n",
+    "    for (i = start; i < end;) {\n",
+    "        uint32_t cp = 0u;\n",
+    "        size_t step = 1u;\n",
+    "        s0_decode_utf8((const unsigned char *)s, end, i, &cp, &step);\n",
+    "        if (cp == '\"' || cp == '\\\\' || cp == '\\t' || cp == '\\r') return 0;\n",
+    "        if ((i == start || i + step == end) && s0_depot_space(cp)) return 0;\n",
+    "        i += step;\n",
+    "    }\n",
+    "    return 1;\n",
+    "}\n",
+    "\n",
     "static int s0_parse_depot_index(const char *depot_dir, S0DepotIndex *out) {\n",
     "    char ypath[S0_MAX_PATH];\n",
-    "    char root_tmp[S0_MAX_STEM];\n",
+    "    size_t yaml_len = 0u;\n",
     "    const char *p = NULL;\n",
     "    int seen_schema = 0;\n",
     "    int seen_root_name = 0;\n",
@@ -106,17 +145,15 @@ pub(crate) const DEPOT_C_SRC: &str = concat!(
     "    memset(&cur, 0, sizeof(cur));\n",
     "    s0_copy_str(out->depot_dir, sizeof(out->depot_dir), depot_dir);\n",
     "    if (!s0_join_path(ypath, sizeof(ypath), depot_dir, \"sn.depot.yaml\") ||\n",
-    "        !s0_read_file_text(ypath, out->yaml_buf, sizeof(out->yaml_buf))) {\n",
-    "        fputs(\"DEPOT_TAMPER: invalid or missing sn.depot.yaml\\n\", stderr);\n",
-    "        return 0;\n",
-    "    }\n",
+    "        !s0_read_file_bytes(ypath, (uint8_t *)out->yaml_buf, sizeof(out->yaml_buf), &yaml_len) ||\n",
+    "        s0_fr_has_forbidden_text_chars((const uint8_t *)out->yaml_buf, yaml_len, 1)) goto fail;\n",
     "    p = out->yaml_buf;\n",
     "    while (*p != '\\0') {\n",
     "        char line[1024];\n",
     "        size_t n = 0u;\n",
     "        const char *s = NULL;\n",
     "        while (*p != '\\0' && *p != '\\n') {\n",
-    "            if (*p != '\\r') {\n",
+    "            if (*p != '\\r' || p[1] != '\\n') {\n",
     "                if (n + 1u >= sizeof(line)) goto fail;\n",
     "                line[n++] = *p;\n",
     "            }\n",
@@ -134,10 +171,10 @@ pub(crate) const DEPOT_C_SRC: &str = concat!(
     "            if (*after != '\\0' && *after != '#') goto fail;\n",
     "            seen_schema = 1;\n",
     "        } else if (!has_cur && !seen_pkgs && strncmp(s, \"root_name:\", 10u) == 0) {\n",
-    "            if (seen_root_name || !s0_extract_yaml_scalar(s + 10, root_tmp, sizeof(root_tmp))) goto fail;\n",
+    "            if (seen_root_name || !s0_depot_valid_root(s + 10)) goto fail;\n",
     "            seen_root_name = 1;\n",
     "        } else if (!has_cur && !seen_pkgs && strncmp(s, \"root_version:\", 13u) == 0) {\n",
-    "            if (seen_root_ver || !s0_extract_yaml_scalar(s + 13, root_tmp, sizeof(root_tmp))) goto fail;\n",
+    "            if (seen_root_ver || !s0_depot_valid_root(s + 13)) goto fail;\n",
     "            seen_root_ver = 1;\n",
     "        } else if (strncmp(s, \"packages:\", 9u) == 0) {\n",
     "            const char *after = s0_skip_ws(s + 9);\n",
@@ -167,7 +204,8 @@ pub(crate) const DEPOT_C_SRC: &str = concat!(
     "            goto fail;\n",
     "        }\n",
     "    }\n",
-    "    if (!seen_schema || !seen_pkgs || !s0_depot_commit_entry(out, &cur, &has_cur, cur_mask) || out->cnt == 0u) {\n",
+    "    if (!seen_schema || !seen_root_name || !seen_root_ver || !seen_pkgs ||\n",
+    "        !s0_depot_commit_entry(out, &cur, &has_cur, cur_mask) || out->cnt == 0u) {\n",
     "        goto fail;\n",
     "    }\n",
     "    return 1;\n",
@@ -493,6 +531,79 @@ pub(crate) const DEPOT_C_SRC: &str = concat!(
     "}\n",
     "\n",
 );
+
+/// A dependency-free package isolates index parsing from dependency resolution.
+pub(crate) fn smoke_test_depot_roots(
+    bin: &std::path::Path,
+    oracle: Option<&std::path::Path>,
+    depot: &std::path::Path,
+    manifest: &std::path::Path,
+) -> Result<(), String> {
+    let check = |roots: &str, valid: bool| -> Result<(), String> {
+        let yaml = format!(
+            "schema_version: 1\n{roots}packages:\n  - name: \"util\"\n    version: \"0.1.0\"\n    dir_name: \"util\"\n    sha256: \"{:064x}\"\n    mcu_ready: true\n",
+            1
+        );
+        crate::write_atomic_nofollow(&depot.join("sn.depot.yaml"), yaml.as_bytes())?;
+        for cli in std::iter::once(bin).chain(oracle) {
+            let out = std::process::Command::new(cli)
+                .args(["pkg-check", "--depot"])
+                .arg(depot)
+                .arg(manifest)
+                .output()
+                .map_err(|e| format!("Failed spawning depot root probe: {e}"))?;
+            // A bootstrap reference can itself be native.
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let matches = match out.status.code() {
+                Some(0) => valid,
+                Some(7) => !valid && stderr.contains("DEPOT_TAMPER"),
+                Some(1) if cli != bin => !valid && stderr.contains("DEPOT_INVALID"),
+                _ => false,
+            };
+            if !matches {
+                return Err(format!(
+                    "Unexpected depot result from {} for {roots:?}: {:?}",
+                    cli.display(),
+                    out.status.code()
+                ));
+            }
+        }
+        Ok(())
+    };
+    let name = "root_name: \"smoke_pkg\"\n";
+    let version = "root_version: \"0.1.0\"\n";
+    check(&format!("{name}{version}"), true)?;
+    check("root_name: smoke_pkg\r\nroot_version: 0.1.0\r\n", true)?;
+    for roots in ["", name, version] {
+        check(roots, false)?;
+    }
+    for (key, other) in [("root_name", version), ("root_version", name)] {
+        check(&format!("{name}{version}{key}: duplicate\n"), false)?;
+        for bad in [
+            "",
+            "\"\"",
+            "\" \"",
+            "\" padded\"",
+            "\"padded \"",
+            "-bad",
+            "\"-bad\"",
+            "\"unclosed",
+            "end\"",
+            "\"ok\"tail",
+            "\"a\\b\"",
+            "a\\b",
+            "a\tb",
+            "a\rb",
+            "\"a\u{202e}b\"",
+            "\"\u{a0}a\"",
+            "\"a\u{3000}\"",
+            "a\0b",
+        ] {
+            check(&format!("{other}{key}: {bad}\n"), false)?;
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

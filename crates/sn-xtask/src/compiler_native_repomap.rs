@@ -354,20 +354,31 @@ done:
     return ok;
 }
 
-static void s0_rm_dep_hashes(const char *s, size_t len, S0RmSym *syms, size_t count) {
+/* A parsed file still contributes symbols when semantic checks fail. */
+typedef enum { S0_RM_UNPARSED, S0_RM_UNCHECKED, S0_RM_CHECKED, S0_RM_OOM } S0RmStatus;
+
+static S0RmStatus s0_rm_check_file(const char *s, size_t len, srx_parse__AstBuf_t *a) {
+    S0RmStatus status = S0_RM_OOM;
     srx_lex__SrcBuf_t *src = calloc(1u, sizeof(*src));
     srx_lex__TokBuf_t *toks = calloc(1u, sizeof(*toks));
-    srx_parse__AstBuf_t *a = calloc(1u, sizeof(*a));
+    if (!src || !toks) goto done;
+    status = S0_RM_UNPARSED;
+    if (len >= sizeof(src->bytes)) goto done;
+    memcpy(src->bytes, s, len);
+    src->len = (uint32_t)len;
+    if (sn_lex__lex_all(src, toks) || sn_parse__parse_module(toks, a)) goto done;
+    status = sn_check__check_module(a) ? S0_RM_UNCHECKED : S0_RM_CHECKED;
+done:
+    free(toks); free(src);
+    return status;
+}
+
+static void s0_rm_dep_hashes(const char *s, size_t len, const srx_parse__AstBuf_t *a, S0RmSym *syms, size_t count) {
     S0RmFn *f = NULL;
     S0FxBuf buf = {0};
     unsigned char *edges = NULL;
-    size_t n = 0, i, j, k, pass;
-    if (!src || !toks || !a || len >= sizeof(src->bytes)) goto done;
-    memcpy(src->bytes, s, len);
-    src->len = (uint32_t)len;
-    if (sn_lex__lex_all(src, toks) || sn_parse__parse_module(toks, a) ||
-        sn_check__check_module(a)) goto done;
-    if (!a->fn_count) goto done;
+    size_t n, i, j, k, pass;
+    if (!a->fn_count) return;
     n = a->fn_count;
     f = calloc(n, sizeof(*f));
     edges = calloc(n, n);
@@ -375,7 +386,8 @@ static void s0_rm_dep_hashes(const char *s, size_t len, S0RmSym *syms, size_t co
     if ((a->sd_count || a->en_count) && !s0_rm_types(a, s, f, &buf)) goto done;
     for (i = 0; i < n; ++i) {
         if (a->fn_name_ln[i] >= sizeof(f[i].name) || a->fn_gen_ord[i]) goto done;
-        s0_graph_copy_slice(f[i].name, sizeof(f[i].name), src, a->fn_name_st[i], a->fn_name_ln[i]);
+        if (a->fn_name_st[i] > len || a->fn_name_ln[i] > len - a->fn_name_st[i]) goto done;
+        memcpy(f[i].name, s + a->fn_name_st[i], a->fn_name_ln[i]);
         if (!s0_rm_signature(&buf, s, a, (uint32_t)i, &f[i])) goto done;
     }
     /* Assign parsed calls, including fallback expressions, by source position.
@@ -421,7 +433,7 @@ done:
     if (f) for (i = 0; i < n; ++i) s0_fx_buf_free(&f[i].external);
     if (f) for (i = 0; i < n; ++i) s0_graph_free_str_list(&f[i].parts);
     s0_fx_buf_free(&buf);
-    free(edges); free(f); free(a); free(toks); free(src);
+    free(edges); free(f);
 }
 "#,
     "static int s0_rm_cmp_sym(const void *a, const void *b) {\n",
@@ -760,6 +772,7 @@ done:
     "    char root[S0_MAX_PATH];\n",
     "    size_t visited = 0u;\n",
     "    S0RmState st;\n",
+    "    srx_parse__AstBuf_t *ast = NULL;\n",
     "    S0FxBuf out;\n",
     "    memset(&st, 0, sizeof(st)); memset(&out, 0, sizeof(out)); root[0] = '\\0';\n",
     "    for (i = 2; i < argc; ++i) {\n",
@@ -813,10 +826,19 @@ done:
     "    for (i = 0; (size_t)i < st.file_cnt; ++i) {\n",
     "        char rel[S0_MAX_PATH]; char *src = NULL; size_t slen = 0u, k = 0u, fn_idx = 0u;\n",
     "        S0WMod mod;\n",
+    "        S0RmStatus status;\n",
     "        memset(&mod, 0, sizeof(mod));\n",
     "        s0_rm_rel_path(root, st.files[i], rel, sizeof(rel));\n",
-    "        if (s0_fx_read_file(st.files[i], &src, &slen) != 0) {\n",
-    "            (void)s0_rm_push_str(&st.degraded, &st.deg_cnt, &st.deg_cap, rel); continue;\n",
+    "        status = S0_RM_UNPARSED;\n",
+    "        if (s0_fx_read_file(st.files[i], &src, &slen) == 0) {\n",
+    "            ast = calloc(1u, sizeof(*ast));\n",
+    "            status = ast ? s0_rm_check_file(src, slen, ast) : S0_RM_OOM;\n",
+    "        }\n",
+    "        if (status != S0_RM_CHECKED) {\n",
+    "            if (status == S0_RM_OOM || !s0_rm_push_str(&st.degraded, &st.deg_cnt, &st.deg_cap, rel)) {\n",
+    "                free(src); rc = 3; goto cleanup;\n",
+    "            }\n",
+    "            if (status == S0_RM_UNPARSED) { free(src); free(ast); ast = NULL; continue; }\n",
     "        }\n",
     "        mod.items = (S0WItem *)calloc(S0_W_MAX_ITEMS, sizeof(S0WItem));\n",
     "        mod.impls = (S0WImpl *)calloc(S0_W_MAX_IMPLS, sizeof(S0WImpl));\n",
@@ -842,7 +864,8 @@ done:
     "            s0_rm_format_sig(it, sym->sig, sizeof(sym->sig));\n",
     "            s0_rm_collect_callees(src, it, sym);\n",
     "        }\n",
-    "        if (json && fn_idx) s0_rm_dep_hashes(src, slen, st.syms + st.sym_cnt - fn_idx, fn_idx);\n",
+    "        if (json && fn_idx && status == S0_RM_CHECKED) s0_rm_dep_hashes(src, slen, ast, st.syms + st.sym_cnt - fn_idx, fn_idx);\n",
+    "        free(ast); ast = NULL;\n",
     "        free(mod.items); free(mod.impls); free(src);\n",
     "    }\n",
     "    s0_rm_compute_ranks(&st, seed_rels, seed_rel_cnt);\n",
@@ -869,6 +892,7 @@ done:
     "        fwrite(out.data, 1u, out.len, stdout); fflush(stdout);\n",
     "    }\n",
     "cleanup:\n",
+    "    free(ast);\n",
     "    s0_fx_buf_free(&out);\n",
     "    for (i = 0; (size_t)i < seed_rel_cnt; ++i) free(seed_rels[i]);\n",
     "    s0_rm_free_strs(st.files, st.file_cnt);\n",
@@ -1032,6 +1056,41 @@ pub(crate) fn smoke_test_native_repomap(repo_root: &Path, bin_path: &Path) -> Re
             check_hashes(&source, &[("leaf", leaf), ("f", f)])?;
         }
         check_hashes("fn f(x: U32) -> U32 ! {} { missing(x) }\n", &[("f", "")])?;
+        // A semantic error keeps f visible without a dependency hash. Syntax
+        // and lexical errors discard the whole file, including valid prefixes.
+        crate::write_atomic_nofollow(&tmp.join("broken.sn"), b"pub fn bad( -> U64 {\n")?;
+        crate::write_atomic_nofollow(
+            &tmp.join("lex.sn"),
+            b"pub fn prefix() -> U32 ! {} { 0 }\n$\n",
+        )?;
+        crate::write_atomic_nofollow(&tmp.join("empty.sn"), b"// No functions.\n")?;
+        for json in [false, true] {
+            let mut command = Command::new(bin_path);
+            command.arg("repo-map");
+            if json {
+                command.arg("--json");
+            }
+            let result = command
+                .arg(&tmp_s)
+                .output()
+                .map_err(|e| format!("Could not run degraded repo-map: {e}"))?;
+            let output = String::from_utf8_lossy(&result.stdout);
+            let summary = if json {
+                r#""files_scanned":5,"degraded_files":["a.sn","broken.sn","lex.sn"]"#
+            } else {
+                "# shulni repo-map (files=5 symbols=2/2)"
+            };
+            if !result.status.success()
+                || !output.contains(summary)
+                || !output.contains("fn f(")
+                || !output.contains("fn beta(")
+                || output.contains("fn bad(")
+                || output.contains("fn prefix(")
+                || (json && !output.contains(r#""total_symbols":2"#))
+            {
+                return Err(format!("Unexpected degraded repo-map: {output}"));
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;

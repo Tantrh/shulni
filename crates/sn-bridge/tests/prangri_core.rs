@@ -22,7 +22,7 @@ fn temp_dir(label: &str) -> PathBuf {
 
 #[test]
 fn prangri_core_ten_pn_kernels_verify_lock_mcu_c11_ubsan_and_wasm_tier2() -> Result<(), String> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = common::manifest_dir();
     let repo_root = manifest_dir
         .parent()
         .and_then(|p| p.parent())

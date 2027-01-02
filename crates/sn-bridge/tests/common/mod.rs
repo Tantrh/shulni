@@ -5,54 +5,96 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// Resolves (or builds once) the `srx-sn` CLI binary without a Cargo dep on `srx-sn`.
-pub fn srx_sn_bin(repo_root: &Path) -> Result<PathBuf, String> {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    if let Some(cached) = BIN.get() {
-        return Ok(cached.clone());
+/// Cargo can reuse a test executable across worktrees in a shared target directory.
+pub fn manifest_dir() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}
+
+/// Cargo places integration tests in either profile/deps or profile/build/pkg/hash/out.
+pub fn test_profile_dir(exe: &Path) -> Option<&Path> {
+    let dir = exe.parent()?;
+    if dir.ends_with("deps") {
+        return dir.parent();
     }
-    let exe_name = format!("srx-sn{}", std::env::consts::EXE_SUFFIX);
-    let mut candidates = Vec::new();
-    if let Some(env_p) = std::env::var_os("SRX_SN_BIN") {
-        let p = PathBuf::from(env_p);
-        if p.is_file() {
-            let _ = BIN.set(p.clone());
-            return Ok(p);
+    if dir.ends_with("out") {
+        let build = dir.parent()?.parent()?.parent()?;
+        if build.ends_with("build") {
+            return build.parent();
         }
     }
-    if let Ok(cur_exe) = std::env::current_exe()
-        && let Some(profile_dir) = cur_exe.parent().and_then(Path::parent)
+    None
+}
+
+pub fn cli_target(repo_root: &Path, profile: Option<&Path>, configured: Option<&Path>) -> PathBuf {
+    // Cargo runs tests in the package directory. A relative target path can
+    // refer to a different directory there than in the invoking shell.
+    if let Some(path) = configured.filter(|p| p.is_absolute()) {
+        return path.to_path_buf();
+    }
+    if let Some(path) = profile.and_then(Path::parent) {
+        return path.to_path_buf();
+    }
+    repo_root.join(configured.unwrap_or(Path::new("target")))
+}
+
+pub fn find_or_build_cli(
+    target: &Path,
+    profile: Option<&Path>,
+    build: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let exe = format!("srx-sn{}", std::env::consts::EXE_SUFFIX);
+    let debug = target.join("debug").join(&exe);
+    if let Some(dir) = profile
+        && dir.parent() == Some(target)
+        && dir.join(&exe).is_file()
     {
-        candidates.push(profile_dir.join(&exe_name));
+        return Ok(dir.join(&exe));
     }
-    candidates.push(repo_root.join("target/debug").join(&exe_name));
-    candidates.push(repo_root.join("target/release").join(&exe_name));
-
-    for cand in candidates {
-        if cand.is_file() {
-            let _ = BIN.set(cand.clone());
-            return Ok(cand);
+    for candidate in [&debug, &target.join("release").join(&exe)] {
+        if candidate.is_file() {
+            return Ok(candidate.clone());
         }
     }
-
-    let status = Command::new("cargo")
-        .args(["build", "--manifest-path"])
-        .arg(repo_root.join("Cargo.toml"))
-        .args(["-p", "srx-sn"])
-        .status()
-        .map_err(|e| format!("failed invoking cargo build -p srx-sn: {e}"))?;
-    if !status.success() {
-        return Err("cargo build -p srx-sn failed".to_owned());
-    }
-    let built = repo_root.join("target/debug").join(&exe_name);
-    if !built.is_file() {
+    build(target)?;
+    if !debug.is_file() {
         return Err(format!(
             "built srx-sn binary missing at {}",
-            built.display()
+            debug.display()
         ));
     }
-    let _ = BIN.set(built.clone());
-    Ok(built)
+    Ok(debug)
+}
+
+/// Resolves (or builds once) the `srx-sn` CLI binary without a Cargo dep on `srx-sn`.
+pub fn srx_sn_bin(repo_root: &Path) -> Result<PathBuf, String> {
+    static BIN: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(bin) = std::env::var_os("SRX_SN_BIN").map(PathBuf::from)
+            && bin.is_file()
+        {
+            return Ok(bin);
+        }
+        let exe = std::env::current_exe().ok();
+        let profile = exe.as_deref().and_then(test_profile_dir);
+        let configured = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+        let target = cli_target(repo_root, profile, configured.as_deref());
+        find_or_build_cli(&target, profile, |dir| {
+            let status = Command::new("cargo")
+                .args(["build", "--manifest-path"])
+                .arg(repo_root.join("Cargo.toml"))
+                .args(["-p", "srx-sn", "--bin", "srx-sn", "--target-dir"])
+                .arg(dir)
+                .status()
+                .map_err(|e| format!("failed invoking cargo build -p srx-sn: {e}"))?;
+            if !status.success() {
+                return Err("cargo build -p srx-sn failed".to_owned());
+            }
+            Ok(())
+        })
+    })
+    .clone()
 }
 
 /// Runs `srx-sn` with `args`, returning stdout on exit 0 or a formatted error otherwise.

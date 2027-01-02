@@ -37,7 +37,7 @@ fn all_five_canonical_seams_emit_valid_sn_c11_headers_and_compile_strict_c11() -
     let dir = temp_dir("all-seams");
     let mut includes = String::new();
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = common::manifest_dir();
     let repo_root = manifest_dir
         .parent()
         .and_then(|p| p.parent())
@@ -438,7 +438,7 @@ fn cli_binary_list_check_and_emit_roundtrip() -> Result<(), String> {
 
 #[test]
 fn sharbh_core_seven_ade_kernels_verify_lock_mcu_c11_ubsan_and_wasm_tier2() -> Result<(), String> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = common::manifest_dir();
     let repo_root = manifest_dir
         .parent()
         .and_then(|p| p.parent())
@@ -664,7 +664,7 @@ fn sharbh_core_seven_ade_kernels_verify_lock_mcu_c11_ubsan_and_wasm_tier2() -> R
 
 #[test]
 fn sn_bridge_stdlib_package_passes_tier1_c11_wasm_and_rust_parity() -> Result<(), String> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = common::manifest_dir();
     let repo_root = manifest_dir
         .parent()
         .and_then(|p| p.parent())
@@ -913,7 +913,7 @@ fn g3_ade_rollback_switches_and_srx_lint_shadow_parity() -> Result<(), String> {
     assert!(ade_out.contains("srx_lint\tsrx-lint\ttrack_b\tSRX_BACKEND_SRX_LINT"));
 
     if let Some((cc, cc_driver, c_std)) = detect_c11_cc() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = common::manifest_dir();
         let repo_root = manifest_dir
             .parent()
             .and_then(|p| p.parent())
@@ -1097,7 +1097,7 @@ fn g12_ten_thousand_mid_flight_drain_cancels_zero_stale_writes() -> Result<(), S
     }
 
     if let Some((cc, cc_driver, c_std)) = detect_c11_cc() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = common::manifest_dir();
         let repo_root = manifest_dir
             .parent()
             .and_then(|p| p.parent())
@@ -1195,7 +1195,7 @@ int main(void) {
 
 #[test]
 fn g16_stdlib_base_and_sys_tracked_abi_headers_zero_drift() -> Result<(), String> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = common::manifest_dir();
     let repo_root = manifest_dir
         .parent()
         .and_then(|p| p.parent())
@@ -1477,4 +1477,42 @@ fn cli_binary_sanitizes_stderr_enforces_arg_bounds_and_rejects_non_utf8() -> Res
         );
     }
     Ok(())
+}
+
+#[test]
+fn compiler_discovery_rechecks_the_external_target_after_build() -> Result<(), String> {
+    let target = temp_dir("external-target");
+    let profile = target.join("debug");
+    for rel in ["deps/test", "build/sn-bridge/abc/out/test"] {
+        let exe = profile.join(rel);
+        assert_eq!(common::test_profile_dir(&exe), Some(profile.as_path()));
+    }
+    let bin = profile.join(format!("srx-sn{}", std::env::consts::EXE_SUFFIX));
+    let resolved = common::find_or_build_cli(&target, Some(&profile), |dir| {
+        assert_eq!(dir, target);
+        fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
+        fs::write(&bin, []).map_err(|e| e.to_string())
+    })?;
+    assert_eq!(resolved, bin);
+    let cached = common::find_or_build_cli(&target, None, |_| Err("unexpected rebuild".into()))?;
+    assert_eq!(cached, bin);
+    fs::remove_dir_all(target).map_err(|e| e.to_string())
+}
+
+#[test]
+fn relative_target_uses_the_profile_instead_of_the_package_directory() {
+    use std::path::Path;
+    let root = Path::new("repo");
+    let profile = Path::new("shared/debug");
+    let configured = Path::new("../shared");
+    assert_eq!(
+        common::cli_target(root, Some(profile), Some(configured)),
+        Path::new("shared")
+    );
+    let absolute = std::env::temp_dir().join("external");
+    assert_eq!(
+        common::cli_target(root, Some(profile), Some(&absolute)),
+        absolute
+    );
+    assert_eq!(common::cli_target(root, None, None), root.join("target"));
 }

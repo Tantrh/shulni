@@ -755,7 +755,7 @@ pub fn build_fix_plan(file: &str, src: &str) -> Vec<RepairItem> {
     };
 
     let mut repairs = Vec::new();
-    let formatted = frontend::format_module(&ast);
+    let formatted = frontend::format_source_module(&ast, src);
     if formatted != src {
         repairs.push(RepairItem {
             code: crate::catalog::DIAG_FMT_DRIFT.to_owned(),

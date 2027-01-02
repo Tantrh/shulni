@@ -545,7 +545,65 @@ pub(crate) const FIX_AND_FMT_C_SRC: &str = concat!(
     "\n",
 );
 
-pub(crate) fn smoke_test_native_fix(bin_path: &Path) -> Result<(), String> {
+fn check_formatter_parity(cli: &Path, tmp: &Path) -> Result<(), String> {
+    let path = tmp.join("parity.sn");
+    let literal = "pub struct Pair {\n    value: U32,\n}\n\npub fn make() -> Pair ! {} {\n    Pair { value: 1 }\n}\n";
+    let externs = "extern fn get() -> U32\n\nextern fn flush() -> Unit ! {Io}\n";
+    for (src, expected) in [
+        (literal, literal),
+        (
+            "// extern\nfn f() -> U32 ! {} {\n    1\n}\n",
+            "// extern\nfn f() -> U32 ! {} {\n    1\n}\n",
+        ),
+        (
+            "extern fn f() -> U32 ! {} pub fn g() -> U32 ! {} { 1 }\n",
+            "extern fn f() -> U32\n\npub fn g() -> U32 ! {} {\n    1\n}\n",
+        ),
+        (
+            "extern fn get() -> U32 ! {}\nextern fn flush() -> Unit ! {Io}\n",
+            externs,
+        ),
+        (
+            "// source header with } and ! {}\npub fn f() -> U32 ! {} { 1 }\n",
+            "// source header with } and ! {}\npub fn f() -> U32 ! {} {\n    1\n}\n",
+        ),
+    ] {
+        for op in ["fmt", "fix"] {
+            crate::write_atomic_nofollow(&path, src.as_bytes())?;
+            let run = |args: &[&str]| {
+                Command::new(cli)
+                    .args(args)
+                    .arg(&path)
+                    .output()
+                    .map_err(|e| format!("Failed to run {args:?} on parity fixture: {e}"))
+            };
+            let dirty = src != expected;
+            let check = run(&["fmt", "--check"])?;
+            let plan = run(&["fix-plan", "--json"])?;
+            if check.status.code() != Some(i32::from(dirty))
+                || !plan.status.success()
+                || String::from_utf8_lossy(&plan.stdout).contains("FMT_DRIFT") != dirty
+            {
+                return Err(format!(
+                    "{} reports incorrect formatting drift for {src:?}",
+                    cli.display()
+                ));
+            }
+            if !run(&[op])?.status.success()
+                || fs::read_to_string(&path).map_err(|e| e.to_string())? != expected
+                || !run(&["fmt", "--check"])?.status.success()
+            {
+                return Err(format!(
+                    "{} {op} disagrees with {expected:?}",
+                    cli.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn smoke_test_native_fix(bin_path: &Path, oracle: Option<&Path>) -> Result<(), String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -557,6 +615,9 @@ pub(crate) fn smoke_test_native_fix(bin_path: &Path) -> Result<(), String> {
     let _ = fs::remove_dir_all(&tmp);
     crate::ensure_safe_dir_nofollow(&tmp)?;
     let res = (|| -> Result<(), String> {
+        for cli in std::iter::once(bin_path).chain(oracle) {
+            check_formatter_parity(cli, &tmp)?;
+        }
         let dirty = tmp.join("dirty.sn");
         crate::write_atomic_nofollow(&dirty, b"pub fn one() -> U32 ! {} { 1 }")?;
         let dirty_s = dirty.to_string_lossy().into_owned();

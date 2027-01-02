@@ -944,7 +944,7 @@ fn query_formatting(text: &str, ast: Option<&Module>) -> Json {
             ("formatted", Json::Null),
         ]);
     };
-    let formatted = frontend::format_module(m);
+    let formatted = frontend::format_source_module(m, text);
     let changed = formatted != text;
     Json::obj([
         ("kind", Json::s("formatting")),

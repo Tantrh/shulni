@@ -3207,6 +3207,28 @@ fn validate_contract_expr_ast(expr: &Expr, file: &str, fn_name: &str) -> Result<
     }
 }
 
+/// Keep the source header when editing a file. Canonical module hashes omit comments.
+pub fn format_source_module(m: &Module, src: &str) -> String {
+    let mut header = String::new();
+    for line in src.lines() {
+        if line.trim_start().starts_with("//") {
+            header.push_str(line);
+            header.push('\n');
+        } else if line.trim().is_empty() {
+            if !header.is_empty() {
+                header.push('\n');
+            }
+        } else {
+            break;
+        }
+    }
+    if header.is_empty() {
+        return format_module(m);
+    }
+    header.push_str(&format_module(m));
+    header
+}
+
 /// Formats a parsed module into canonical `.sn` text (4-space indent, LF, sorted effects).
 pub fn format_module(m: &Module) -> String {
     let mut out = String::new();
@@ -3823,6 +3845,19 @@ fn fmt_postfix_target(target: &Expr, out: &mut String, indent: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_edits_keep_header_out_of_canonical_module_text() -> Result<(), String> {
+        let src = "// license }\n// source note\n\npub fn id() -> U32 ! {} { 1 }\n";
+        let module = parse_module("header.sn", src).map_err(|d| format!("{d:?}"))?;
+        let body = "pub fn id() -> U32 ! {} {\n    1\n}\n";
+        assert_eq!(format_module(&module), body);
+        assert_eq!(
+            format_source_module(&module, src),
+            format!("// license }}\n// source note\n\n{body}")
+        );
+        Ok(())
+    }
 
     #[test]
     fn utf8_string_literal_roundtrips_and_tracks_escaped_newline_line() -> Result<(), String> {

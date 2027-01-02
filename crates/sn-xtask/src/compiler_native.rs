@@ -396,7 +396,7 @@ fn smoke_test_native_compiler(
     smoke_test_native_core_cli(repo_root, bin_path)?;
     smoke_test_native_frontier(bin_path, oracle_bin)?;
     smoke_test_native_worker(bin_path)?;
-    smoke_test_native_fix(bin_path)?;
+    smoke_test_native_fix(bin_path, oracle_bin)?;
     smoke_test_native_repomap(repo_root, bin_path)?;
     smoke_test_native_mcp(bin_path)?;
     smoke_test_native_wasm(repo_root, bin_path)?;

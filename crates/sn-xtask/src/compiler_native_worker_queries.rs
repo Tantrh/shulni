@@ -500,10 +500,33 @@ pub(crate) const WORKER_QUERIES_C_SRC: &str = concat!(
     "    return 1;\n",
     "}\n",
     "\n",
+    r#"
+/* A field starts with identifier ':'; a match arm can start with 'Enum::'. */
+static int s0_fmt_has_fields(const char *s, size_t n, size_t p) {
+    size_t name;
+    while (p < n && isspace((unsigned char)s[p])) ++p;
+    name = p;
+    while (p < n && s0_is_ident_char((unsigned char)s[p])) ++p;
+    if (p == name) return 0;
+    while (p < n && isspace((unsigned char)s[p])) ++p;
+    return p < n && s[p] == ':' && (p + 1u == n || s[p + 1u] != ':');
+}
+
+static int s0_fmt_literal(S0FmtBuf *b, const char *s, size_t start, size_t end) {
+    size_t p = start + 1u, last = end - 1u;
+    /* Never join a closing brace to a line comment. */
+    if (s[last] != '}' || memchr(s + start, '/', end - start))
+        return s0_fmt_putn(b, s + start, end - start);
+    while (p < last && isspace((unsigned char)s[p])) ++p;
+    while (last > p && isspace((unsigned char)s[last - 1u])) --last;
+    return s0_fmt_putn(b, "{ ", 2u) && s0_fmt_putn(b, s + p, last - p) &&
+           s0_fmt_putn(b, " }", 2u);
+}
+"#,
     "static int s0_w_format_text_alloc(const char *text, size_t len, char **out_buf, size_t *out_len, int *changed) {\n",
     "    S0FmtBuf fb;\n",
     "    size_t i = 0u;\n",
-    "    int indent = 0;\n",
+    "    int indent = 0, external = 0, struct_decl = 0;\n",
     "    *out_buf = NULL;\n",
     "    if (out_len) *out_len = 0u;\n",
     "    *changed = 0;\n",
@@ -519,10 +542,49 @@ pub(crate) const WORKER_QUERIES_C_SRC: &str = concat!(
     "            if (!s0_fmt_putn(&fb, text + i, sl)) { free(fb.data); return 0; }\n",
     "            i = end - 1u; continue;\n",
     "        }\n",
-    "        if (c == '{') {\n",
-    "            size_t b = i;\n",
-    "            while (b > 0u && (text[b - 1u] == ' ' || text[b - 1u] == '\\t')) --b;\n",
-    "            if (b == 0u || text[b - 1u] != '!') {\n",
+    r#"
+        if (!indent && c == 's' && s0_tok_eq_kw(text, len, i, "struct", 6u)) struct_decl = 1;
+        if (external && (c == '@' || (c == 'p' && s0_tok_eq_kw(text, len, i, "pub", 3u)) ||
+            (c == 'e' && s0_tok_eq_kw(text, len, i, "extern", 6u)) ||
+            (c == 'f' && s0_tok_eq_kw(text, len, i, "fn", 2u)))) {
+            /* Adjacent declarations can share a line. Never remove a regular fn's effect row. */
+            while (fb.len && (fb.data[fb.len - 1u] == ' ' || fb.data[fb.len - 1u] == '\t')) --fb.len;
+            if (!s0_fmt_putn(&fb, "\n\n", 2u)) { free(fb.data); return 0; }
+            external = 0;
+        }
+        if (!indent && c == 'f' && s0_tok_eq_kw(text, len, i, "fn", 2u)) {
+            size_t p = i;
+            while (p && (text[p - 1u] == ' ' || text[p - 1u] == '\t')) --p;
+            external = p >= 6u && s0_tok_eq_kw(text, len, p - 6u, "extern", 6u);
+        }
+        if (c == '\n' && external) {
+            external = 0;
+            if (i + 1u < len && !isspace((unsigned char)text[i + 1u]) &&
+                !s0_fmt_putc(&fb, '\n')) { free(fb.data); return 0; }
+        }
+        if (c == '{') {
+            size_t b = i;
+            int declaring = struct_decl;
+            struct_decl = 0;
+            while (b > 0u && (text[b - 1u] == ' ' || text[b - 1u] == '\t')) --b;
+            if (b && text[b - 1u] == '!') {
+                size_t end = s0_w_find_matching_brace(text, len, i), k = i + 1u;
+                while (k < end && (text[k] == ' ' || text[k] == '\t')) ++k;
+                if (external && k < end && text[k] == '}' && fb.len >= i - b + 1u) {
+                    fb.len -= i - b + 1u;
+                    while (fb.len && (fb.data[fb.len - 1u] == ' ' || fb.data[fb.len - 1u] == '\t')) --fb.len;
+                } else if (!s0_fmt_putn(&fb, text + i, end - i)) { free(fb.data); return 0; }
+                i = end - 1u;
+                continue;
+            }
+            if (!declaring && s0_fmt_has_fields(text, len, i + 1u)) {
+                size_t end = s0_w_find_matching_brace(text, len, i);
+                if (!s0_fmt_literal(&fb, text, i, end)) { free(fb.data); return 0; }
+                i = end - 1u;
+                continue;
+            }
+            {
+"#,
     "                size_t k = i + 1u;\n",
     "                while (k < len && (text[k] == ' ' || text[k] == '\\t')) ++k;\n",
     "                if (k < len && (text[k] == '\\n' ||\n",
@@ -553,7 +615,7 @@ pub(crate) const WORKER_QUERIES_C_SRC: &str = concat!(
     "    }\n",
     "    if (!s0_fmt_reserve(&fb, 0u)) { free(fb.data); return 0; }\n",
     "    fb.data[fb.len] = '\\0';\n",
-    "    if (fb.len == len && (len == 0u || memcmp(fb.data, text, len) == 0)) *changed = 0;\n",
+    "    *changed = fb.len != len || (len && memcmp(fb.data, text, len) != 0);\n",
     "    *out_buf = fb.data;\n",
     "    if (out_len) *out_len = fb.len;\n",
     "    return 1;\n",

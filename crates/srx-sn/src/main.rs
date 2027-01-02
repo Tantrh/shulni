@@ -501,7 +501,7 @@ fn cmd_fmt(args: &[String]) -> Result<(), (u8, String)> {
             }
             (1, "Parse failed.".to_owned())
         })?;
-        let formatted = frontend::format_module(&ast);
+        let formatted = frontend::format_source_module(&ast, &src);
         if check_only {
             if formatted != src {
                 return Err((1, format!("Unformatted file: {}", path.display())));

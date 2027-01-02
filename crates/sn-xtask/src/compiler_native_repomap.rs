@@ -50,6 +50,380 @@ pub(crate) const REPOMAP_C_SRC: &str = concat!(
     "    return strcmp(*sa, *sb);\n",
     "}\n",
     "\n",
+    r#"
+/* Match ir.rs::lower_and_check. Keep all 64 hex digits until presentation.
+ * A missing digest means the native front end could not represent the IR. */
+typedef struct {
+    char name[S0_MAX_STEM];
+    char sig[65], dep[65];
+    S0FxBuf external;
+    S0GraphStrList parts;
+} S0RmFn;
+
+static int s0_rm_attrs(S0FxBuf *b, const srx_parse__AstBuf_t *a, uint32_t i) {
+    const char *names[] = {"allow_secret", "crypto_leaf", "no_trap", "trusted_extern"};
+    int flags[] = {a->fn_is_allow_secret[i], a->fn_is_crypto_leaf[i],
+                   a->fn_is_no_trap[i], a->fn_is_trusted_extern[i]};
+    size_t k, start = b->len;
+    for (k = 0; k < 4; ++k) {
+        if (!flags[k]) continue;
+        if ((b->len != start && !s0_fx_puts(b, ",")) || !s0_fx_puts(b, names[k])) return 0;
+    }
+    return 1;
+}
+
+typedef struct { const char *name, *mangled; uint32_t size; } S0RmScalar;
+static const S0RmScalar s0_rm_scalars[] = {
+    {"U8","u8",1}, {"U16","u16",2}, {"U32","u32",4}, {"U64","u64",8},
+    {"I8","i8",1}, {"I16","i16",2}, {"I32","i32",4}, {"I64","i64",8},
+    {"Bool","bool",1}, {"Str","str",16}, {"Bytes","bytes",16}, {"Unit","unit",0},
+    {"F32","f32",4}, {"F64","f64",8}, {"Secret","secret",8}, {"LockGuard","lock_guard",8}
+};
+
+static int s0_rm_ty(S0FxBuf *b, const char *s, size_t n, uint32_t wrap, uint32_t err) {
+    size_t k;
+    if (wrap == 3u) return s0_fx_puts(b, "secret");
+    if (wrap == 2u && !s0_fx_puts(b, "opt_")) return 0;
+    if (wrap == 1u && !s0_fx_puts(b, "res_")) return 0;
+    for (k = 0; k < sizeof(s0_rm_scalars)/sizeof(*s0_rm_scalars); ++k) {
+        const S0RmScalar *sc = &s0_rm_scalars[k];
+        if (n == strlen(sc->name) && !memcmp(s, sc->name, n)) {
+            s = sc->mangled; n = strlen(s);
+            break;
+        }
+    }
+    if (!s0_fx_put_mem(b, s, n)) return 0;
+    if (wrap != 1u) return 1;
+    return err >= 1u && err <= 9u && s0_fx_puts(b, "_") && s0_fx_puts(b, s0_rm_scalars[err-1u].mangled);
+}
+
+
+typedef struct {
+    uint32_t at, len, size, align;
+    uint64_t hash;
+    S0FxBuf fingerprint;
+} S0RmType;
+
+/* Native fields retain the type token hash. Resolve the type in declaration
+ * dependency order so forward references have the same offsets as Rust IR. */
+static int s0_rm_layout(const srx_parse__AstBuf_t *a, const char *s,
+                        S0RmType *types, size_t index, S0FxBuf *fields) {
+    const int en = index >= a->sd_count;
+    size_t i = en ? index - a->sd_count : index, j, k;
+    uint32_t num = en ? a->en_v_cnt[i] : a->sd_f_cnt[i];
+    S0RmType *t = &types[index];
+    S0FxBuf *b = &t->fingerprint;
+    uint32_t size = 0, align = en ? 4u : 1u;
+    fields->len = 0;
+    for (j = 0; j < num; ++j) {
+        uint32_t p = (en ? a->en_v_st[i] : a->sd_f_st[i]) + (uint32_t)j;
+        uint32_t at = en ? a->ev_name_st[p] : a->sf_name_st[p];
+        uint32_t ln = en ? a->ev_name_ln[p] : a->sf_name_ln[p];
+        uint64_t hash = en ? a->ev_pty_h[p] : a->sf_ty_h[p];
+        uint32_t arr = en ? 0u : a->sf_arr_len[p], sz = 0, al = 0;
+        if ((j && !s0_fx_puts(fields, ",")) || !s0_fx_put_mem(fields, s + at, ln) ||
+            !s0_fx_puts(fields, ":")) return 0;
+        if (en && !a->ev_has_payload[p]) {
+            if (!s0_fx_puts(fields, "none")) return 0;
+            continue;
+        }
+        if (arr && !s0_fx_puts(fields, "arr_")) return 0;
+        if (en ? a->ev_pty_is_secret[p] : a->sf_is_secret[p]) {
+            if (!s0_fx_puts(fields, "secret")) return 0;
+            sz = al = 8u;
+        }
+        for (k = 0; !al && k < sizeof(s0_rm_scalars)/sizeof(*s0_rm_scalars); ++k) {
+            const S0RmScalar *sc = &s0_rm_scalars[k];
+            if (hash != s0_m61_hash_cstr(sc->name, strlen(sc->name))) continue;
+            if (!s0_fx_puts(fields, sc->mangled)) return 0;
+            sz = sc->size;
+            al = sz == 16u ? 4u : (sz ? sz : 1u);
+        }
+        for (k = 0; !al && k < a->sd_count + a->en_count; ++k) {
+            if (types[k].hash != hash) continue;
+            if (!types[k].align) return -1;
+            if (!s0_fx_put_mem(fields, s + types[k].at, types[k].len)) return 0;
+            sz = types[k].size; al = types[k].align;
+        }
+        if (!al) return 0;
+        if (al > align) align = al;
+        if (en) {
+            if (sz > size) size = sz;
+        } else {
+            if (arr && (!s0_fx_puts(fields, "_") || !s0_fx_put_u64(fields, arr))) return 0;
+            if (size > UINT32_MAX - al) return 0;
+            size = s0_align_up_u32(size, al);
+            if (!s0_fx_puts(fields, ":") || !s0_fx_put_u64(fields, size)) return 0;
+            if ((uint64_t)sz * (arr ? arr : 1u) > UINT32_MAX - size) return 0;
+            size += sz * (arr ? arr : 1u);
+        }
+    }
+    if (size > UINT32_MAX - 2u * align) return 0;
+    if (en && !a->en_is_tagged[i]) size = align = 8u;
+    else if (en) size += align;
+    t->align = align;
+    t->size = size ? s0_align_up_u32(size, align) : 1u;
+    return s0_fx_puts(b, en ? "enum:" : "struct:") && s0_fx_put_mem(b, s + t->at, t->len) &&
+        s0_fx_puts(b, ":") && s0_fx_put_u64(b, t->size) && s0_fx_puts(b, ":") &&
+        s0_fx_put_u64(b, align) && s0_fx_puts(b, ":") && s0_fx_put_mem(b, fields->data, fields->len);
+}
+
+static int s0_rm_types(const srx_parse__AstBuf_t *a, const char *s, S0RmFn *f, S0FxBuf *buf) {
+    size_t n = a->sd_count + a->en_count, i, j, k, left = n;
+    S0RmType *types = calloc(n, sizeof(*types));
+    int ok = 0;
+    if (!types) return 0;
+    for (i = 0; i < n; ++i) {
+        int en = i >= a->sd_count;
+        j = en ? i - a->sd_count : i;
+        types[i].hash = en ? a->en_name_h[j] : a->sd_name_h[j];
+        types[i].at = en ? a->en_name_st[j] : a->sd_name_st[j];
+        types[i].len = en ? a->en_name_ln[j] : a->sd_name_ln[j];
+    }
+    while (left) {
+        size_t prev = left;
+        for (i = 0; i < n; ++i) {
+            int status;
+            if (types[i].align) continue;
+            status = s0_rm_layout(a, s, types, i, buf);
+            if (!status) goto done;
+            if (status > 0) --left;
+        }
+        if (left == prev) goto done;
+    }
+    for (i = 0; i < a->fn_count; ++i) {
+        for (j = 0; j < n; ++j) {
+            uint64_t h = types[j].hash;
+            int used = a->fn_ret_ty_h[i] == h;
+            for (k = 0; !used && k < a->fn_p_cnt[i]; ++k) used = a->p_ty_h[a->fn_p_st[i]+k] == h;
+            for (k = 0; !used && k < a->fn_s_cnt[i]; ++k) used = a->st_ty_h[a->fn_s_st[i]+k] == h;
+            if (used && !s0_graph_push_str(&f[i].parts, (const unsigned char *)types[j].fingerprint.data,
+                                           types[j].fingerprint.len)) goto done;
+        }
+    }
+    for (k = 0; k < a->ex_count; ++k) {
+        if (a->ex_kind[k] != 7u && a->ex_kind[k] != 10u) continue;
+        for (i = 0; i+1 < a->fn_count && a->fn_name_st[i+1] <= a->ex_name_st[k]; ++i) {}
+        for (j = 0; j < n; ++j) {
+            if (types[j].hash == a->ex_name_h[k] &&
+                !s0_graph_push_str(&f[i].parts, (const unsigned char *)types[j].fingerprint.data,
+                                   types[j].fingerprint.len)) goto done;
+        }
+    }
+    ok = 1;
+done:
+    for (i = 0; i < n; ++i) s0_fx_buf_free(&types[i].fingerprint);
+    free(types);
+    return ok;
+}
+/* Contract expressions use the token and expression kinds from parse.sn. */
+static int s0_rm_expr(S0FxBuf *b, const char *s, const srx_parse__AstBuf_t *a,
+                      uint32_t id, unsigned depth) {
+    static const char *const ops[] = {"==","!=","<","<=",">",">=","+","-","*","/","%","&&","||"};
+    uint32_t k, op, l, r;
+    const char *name = NULL;
+    if (id >= a->ex_count || depth > 128u) return 0;
+    k = a->ex_kind[id]; op = a->ex_op[id]; l = a->ex_lhs[id]; r = a->ex_rhs[id];
+    if (k == 1u) return s0_fx_puts(b, "int:") && s0_fx_put_u64(b, a->ex_val[id]);
+    if (k == 2u) return s0_fx_puts(b, a->ex_val[id] ? "bool:1" : "bool:0");
+    if (k == 3u || k == 4u) {
+        uint32_t j;
+        if (!s0_fx_puts(b, k == 3u ? "id:" : "call:") ||
+            !s0_fx_put_mem(b, s + a->ex_name_st[id], a->ex_name_ln[id])) return 0;
+        if (k == 3u) return 1;
+        if (!s0_fx_puts(b, "<>(")) return 0;
+        for (j = 0; j < a->ex_argc[id]; ++j) {
+            if (l + j >= a->ca_count || (j && !s0_fx_puts(b, ",")) ||
+                !s0_rm_expr(b, s, a, a->ca_expr[l+j], depth+1u)) return 0;
+        }
+        return s0_fx_puts(b, ")");
+    }
+    if (k == 9u) return s0_fx_puts(b, "idx:(") && s0_rm_expr(b, s, a, l, depth+1u) &&
+        s0_fx_puts(b, ")[") && s0_rm_expr(b, s, a, r, depth+1u) && s0_fx_puts(b, "]");
+    if (k != 5u && k != 12u) return 0;
+    if (op >= 22u && op <= 34u) name = ops[op-22u];
+    if (op == 19u) name = "!";
+    if (op == 50u) name = "&";
+    if (op == 51u) name = "~";
+    if (op == 57u) name = "|";
+    if (op == 58u) name = "^";
+    if (op == 59u) name = "<<";
+    if (op == 60u) name = ">>";
+    return name && s0_fx_puts(b, k == 5u ? "bin:" : "un:") && s0_fx_puts(b, name) &&
+        s0_fx_puts(b, "(") && s0_rm_expr(b, s, a, l, depth+1u) &&
+        (k == 12u || (s0_fx_puts(b, ",") && s0_rm_expr(b, s, a, r, depth+1u))) && s0_fx_puts(b, ")");
+}
+
+static int s0_rm_signature(S0FxBuf *b, const char *s, const srx_parse__AstBuf_t *a,
+                           uint32_t i, S0RmFn *f) {
+    char contract[65];
+    uint32_t j;
+    int ext = a->fn_is_extern[i];
+    b->len = 0;
+    if (!s0_fx_puts(b, "attrs=") || !s0_rm_attrs(b, a, i) || !s0_fx_puts(b, "|")) return 0;
+    for (j = 0; j < a->fn_req_cnt[i]; ++j) {
+        uint32_t r = a->fn_req_st[i] + j;
+        if ((j && !s0_fx_puts(b, ";")) || !s0_fx_puts(b, a->req_is_ensures[r] ? "ens:" : "req:") ||
+            !s0_rm_expr(b, s, a, a->req_cond[r], 0u)) return 0;
+        if (a->req_has_else[r] && (!s0_fx_puts(b, "|else:") ||
+            !s0_rm_expr(b, s, a, a->req_else[r], 0u))) return 0;
+    }
+    s0_sha256_hex_buf((const uint8_t *)b->data, b->len, contract);
+    b->len = 0;
+    if (ext) {
+        if (!s0_fx_puts(b, "ext:")) return 0;
+    } else if (!s0_fx_puts(b, a->fn_is_pub[i] ? "pub=true|attrs=" : "pub=false|attrs=") ||
+               !s0_rm_attrs(b, a, i) || !s0_fx_puts(b, "|name=")) return 0;
+    if (!s0_fx_puts(b, f->name) || !s0_fx_puts(b, ext ? ":(" : "|params=[")) return 0;
+    for (j = 0; j < a->fn_p_cnt[i]; ++j) {
+        uint32_t p = a->fn_p_st[i] + j;
+        if ((j && !s0_fx_puts(b, ",")) || !s0_fx_put_mem(b, s + a->p_name_st[p], a->p_name_ln[p]) ||
+            !s0_fx_puts(b, ":")) return 0;
+        if (a->p_ref_kind[p] && !s0_fx_puts(b, a->p_ref_kind[p] == 2u ? "ref_mut_" : "ref_")) return 0;
+        if (a->p_arr_len[p] && !s0_fx_puts(b, "arr_")) return 0;
+        if (!s0_rm_ty(b, s + a->p_ty_st[p], a->p_ty_ln[p], a->p_wrap[p], a->p_err[p])) return 0;
+        if (a->p_arr_len[p] && (!s0_fx_puts(b, "_") || !s0_fx_put_u64(b, a->p_arr_len[p]))) return 0;
+    }
+    if (!s0_fx_puts(b, ext ? ")->" : "]|ret=")) return 0;
+    if (!a->fn_has_ret[i]) {
+        if (!s0_fx_puts(b, "unit")) return 0;
+    } else if (!s0_rm_ty(b, s + a->fn_ret_ty_st[i], a->fn_ret_ty_ln[i],
+                         a->fn_ret_wrap[i], a->fn_ret_err[i])) return 0;
+    if (!s0_fx_puts(b, ext ? ":" : "|eff=") || !s0_fx_put_u64(b, a->fn_eff_mask[i])) return 0;
+    if (ext) return s0_fx_puts(b, ":") && s0_rm_attrs(b, a, i) &&
+                    s0_fx_put_mem(&f->external, b->data, b->len);
+    if (!s0_fx_puts(b, "|contract=") || !s0_fx_puts(b, contract)) return 0;
+    s0_sha256_hex_buf((const uint8_t *)b->data, b->len, f->sig);
+    return 1;
+}
+
+static int s0_rm_by_name(const void *p, const void *q) {
+    return strcmp((*(S0RmFn *const *)p)->name, (*(S0RmFn *const *)q)->name);
+}
+
+/* Direct edges use bit 0, reachability uses bit 1. A cycle contributes
+ * exactly one digest of its members' signatures in name order. */
+static int s0_rm_digest(S0RmFn *f, size_t n, const unsigned char *edges, size_t i) {
+    S0GraphStrList parts = f[i].parts;
+    memset(&f[i].parts, 0, sizeof(f[i].parts));
+    S0FxBuf part = {0};
+    S0Sha256 ctx;
+    S0RmFn **members = NULL;
+    size_t count = 0, j;
+    int ok = 0;
+    if (edges[i*n+i]) {
+        char cycle[65];
+        members = calloc(n, sizeof(*members));
+        if (!members) goto done;
+        for (j = 0; j < n; ++j) {
+            if (edges[i*n+j] && edges[j*n+i]) members[count++] = &f[j];
+        }
+        qsort(members, count, sizeof(*members), s0_rm_by_name);
+        s0_sha256_init(&ctx);
+        for (j = 0; j < count; ++j) s0_sha256_update_str(&ctx, members[j]->sig);
+        s0_sha256_hex_finish(&ctx, cycle);
+        if (!s0_fx_puts(&part, "cycle:") || !s0_fx_puts(&part, cycle) ||
+            !s0_graph_push_str(&parts, (const unsigned char *)part.data, part.len)) goto done;
+    }
+    for (j = 0; j < n; ++j) {
+        if (!(edges[i*n+j] & 1u) || edges[j*n+i]) continue;
+        if (f[j].external.len) {
+            if (!s0_graph_push_str(&parts, (const unsigned char *)f[j].external.data,
+                                   f[j].external.len)) goto done;
+            continue;
+        }
+        part.len = 0;
+        if (!s0_fx_puts(&part, "fn:") || !s0_fx_puts(&part, f[j].name) ||
+            !s0_fx_puts(&part, ":") || !s0_fx_puts(&part, f[j].sig) ||
+            !s0_fx_puts(&part, ":") || !s0_fx_puts(&part, f[j].dep) ||
+            !s0_graph_push_str(&parts, (const unsigned char *)part.data, part.len)) goto done;
+    }
+    if (parts.count > 1) qsort(parts.items, parts.count, sizeof(*parts.items), s0_rm_cmp_cstr);
+    s0_sha256_init(&ctx);
+    for (j = 0; j < parts.count; ++j) {
+        if (j && !strcmp(parts.items[j], parts.items[j-1])) continue;
+        if (j) s0_sha256_update_str(&ctx, "|");
+        s0_sha256_update_str(&ctx, parts.items[j]);
+    }
+    s0_sha256_hex_finish(&ctx, f[i].dep);
+    ok = 1;
+done:
+    free(members);
+    s0_graph_free_str_list(&parts);
+    s0_fx_buf_free(&part);
+    return ok;
+}
+
+static void s0_rm_dep_hashes(const char *s, size_t len, S0RmSym *syms, size_t count) {
+    srx_lex__SrcBuf_t *src = calloc(1u, sizeof(*src));
+    srx_lex__TokBuf_t *toks = calloc(1u, sizeof(*toks));
+    srx_parse__AstBuf_t *a = calloc(1u, sizeof(*a));
+    S0RmFn *f = NULL;
+    S0FxBuf buf = {0};
+    unsigned char *edges = NULL;
+    size_t n = 0, i, j, k, pass;
+    if (!src || !toks || !a || len >= sizeof(src->bytes)) goto done;
+    memcpy(src->bytes, s, len);
+    src->len = (uint32_t)len;
+    if (sn_lex__lex_all(src, toks) || sn_parse__parse_module(toks, a) ||
+        sn_check__check_module(a)) goto done;
+    if (!a->fn_count) goto done;
+    n = a->fn_count;
+    f = calloc(n, sizeof(*f));
+    edges = calloc(n, n);
+    if (!f || !edges) goto done;
+    if ((a->sd_count || a->en_count) && !s0_rm_types(a, s, f, &buf)) goto done;
+    for (i = 0; i < n; ++i) {
+        if (a->fn_name_ln[i] >= sizeof(f[i].name) || a->fn_gen_ord[i]) goto done;
+        s0_graph_copy_slice(f[i].name, sizeof(f[i].name), src, a->fn_name_st[i], a->fn_name_ln[i]);
+        if (!s0_rm_signature(&buf, s, a, (uint32_t)i, &f[i])) goto done;
+    }
+    /* Assign parsed calls, including fallback expressions, by source position.
+     * The ranking scanner limits callee count, so do not reuse its list here. */
+    for (k = 0; k < a->ex_count; ++k) {
+        uint32_t at = a->ex_name_st[k];
+        if (a->ex_kind[k] != 4u || at < a->fn_name_st[0]) continue;
+        for (i = 0; i + 1 < n && a->fn_name_st[i+1] <= at; ++i) {}
+        for (j = 0; j < n; ++j) {
+            if (i != j && a->fn_name_ln[j] == a->ex_name_ln[k] &&
+                !memcmp(s + at, f[j].name, a->ex_name_ln[k])) edges[i*n+j] = 1u;
+        }
+    }
+    for (k = 0; k < n; ++k) {
+        for (i = 0; i < n; ++i) {
+            if (!edges[i*n+k]) continue;
+            for (j = 0; j < n; ++j) if (edges[k*n+j]) edges[i*n+j] |= 2u;
+        }
+    }
+    for (pass = 0; pass < n; ++pass) {
+        int progress = 0;
+        for (i = 0; i < n; ++i) {
+            if (f[i].dep[0] || f[i].external.len) continue;
+            for (j = 0; j < n; ++j) {
+                if ((edges[i*n+j] & 1u) && !edges[j*n+i] && !f[j].dep[0] && !f[j].external.len) break;
+            }
+            if (j != n) continue;
+            if (!s0_rm_digest(f, n, edges, i)) goto done;
+            progress = 1;
+        }
+        if (!progress) break;
+    }
+    for (k = 0; k < count; ++k) {
+        for (i = 0; i < n; ++i) {
+            if (strcmp(syms[k].name, f[i].name) == 0) {
+                memcpy(syms[k].dep_env_hash, f[i].dep, 12u);
+                syms[k].dep_env_hash[12] = '\0';
+                break;
+            }
+        }
+    }
+done:
+    if (f) for (i = 0; i < n; ++i) s0_fx_buf_free(&f[i].external);
+    if (f) for (i = 0; i < n; ++i) s0_graph_free_str_list(&f[i].parts);
+    s0_fx_buf_free(&buf);
+    free(edges); free(f); free(a); free(toks); free(src);
+}
+"#,
     "static int s0_rm_cmp_sym(const void *a, const void *b) {\n",
     "    const S0RmSym *sa = (const S0RmSym *)a;\n",
     "    const S0RmSym *sb = (const S0RmSym *)b;\n",
@@ -451,7 +825,6 @@ pub(crate) const REPOMAP_C_SRC: &str = concat!(
     "        for (k = 0u; k < mod.item_cnt && st.sym_cnt < S0_RM_MAX_SYMS; ++k) {\n",
     "            const S0WItem *it = &mod.items[k];\n",
     "            S0RmSym *sym = NULL;\n",
-    "            char hex[65];\n",
     "            if (it->kind != S0_WK_FN) continue;\n",
     "            if (st.sym_cnt >= st.sym_cap) {\n",
     "                size_t nc = st.sym_cap ? st.sym_cap * 2u : 32u;\n",
@@ -467,13 +840,9 @@ pub(crate) const REPOMAP_C_SRC: &str = concat!(
     "            s0_copy_str(sym->name, sizeof(sym->name), it->name);\n",
     "            sym->is_pub = it->is_pub;\n",
     "            s0_rm_format_sig(it, sym->sig, sizeof(sym->sig));\n",
-    "            if (it->decl_end < it->decl_start || it->decl_end > slen) {\n",
-    "                free(mod.items); free(mod.impls); free(src); rc = 3; goto cleanup;\n",
-    "            }\n",
-    "            s0_sha256_hex_buf((const uint8_t *)(src + it->decl_start), it->decl_end - it->decl_start, hex);\n",
-    "            memcpy(sym->dep_env_hash, hex, 12u); sym->dep_env_hash[12] = '\\0';\n",
     "            s0_rm_collect_callees(src, it, sym);\n",
     "        }\n",
+    "        if (json && fn_idx) s0_rm_dep_hashes(src, slen, st.syms + st.sym_cnt - fn_idx, fn_idx);\n",
     "        free(mod.items); free(mod.impls); free(src);\n",
     "    }\n",
     "    s0_rm_compute_ranks(&st, seed_rels, seed_rel_cnt);\n",
@@ -603,6 +972,66 @@ pub(crate) fn smoke_test_native_repomap(repo_root: &Path, bin_path: &Path) -> Re
                 seed_flag.status.code()
             ));
         }
+        // Compare Rust repo-map vectors by symbol, independently of ranking.
+        let check_hashes = |source: &str, expected: &[(&str, &str)]| -> Result<(), String> {
+            crate::write_atomic_nofollow(&a_sn, source.as_bytes())?;
+            let output = Command::new(bin_path)
+                .args(["repo-map", "--json", &a_s])
+                .output()
+                .map_err(|e| format!("Could not run repo-map: {e}"))?;
+            let json = String::from_utf8_lossy(&output.stdout);
+            for (name, hash) in expected {
+                let matches = json.split("},{").any(|symbol| {
+                    symbol.contains(&format!("\"name\":\"{name}\""))
+                        && symbol.contains(&format!("\"dep_env_hash\":\"{hash}\""))
+                });
+                if !output.status.success() || !matches {
+                    return Err(format!(
+                        "Expected {name} dependency hash {hash} for {source}: {json}"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        // Body changes leave callers stable. Contracts invalidate indirect callers.
+        for (body, entry, outer) in [
+            ("{ x + 1 }", "067d48166bfb", "64c835177142"),
+            ("{ x + 2 }", "067d48166bfb", "64c835177142"),
+            ("requires x < 20 { x + 1 }", "fed27d0a66ca", "87dd3ed16c46"),
+        ] {
+            let source = format!(
+                "pub fn outer(y: U64) -> U64 ! {{}} {{ entry(y) }}\n\
+                 pub fn entry(x: U64) -> U64 ! {{}} {{ helper(x) }}\n\
+                 pub fn helper(x: U64) -> U64 ! {{}} {body}\n"
+            );
+            check_hashes(
+                &source,
+                &[
+                    ("helper", "e3b0c44298fc"),
+                    ("entry", entry),
+                    ("outer", outer),
+                ],
+            )?;
+        }
+        check_hashes(
+            "fn def(x: U32) -> U32 ! {} { abc(x) }\nfn abc(x: U32) -> U32 ! {} { def(x) }\n",
+            &[("abc", "6e9797ad9f64"), ("def", "6e9797ad9f64")],
+        )?;
+        check_hashes(
+            "extern fn read(x: U32) -> U32 ! {Io}\nfn f(x: U32) -> U32 ! {Io} { read(x) }\n",
+            &[("f", "eb276b4544b7")],
+        )?;
+        for (fields, leaf, f) in [
+            ("x: U32", "b426587a032e", "c1ed8989349d"),
+            ("x: U32, y: U32", "45d205abaa47", "0539a5b090fa"),
+        ] {
+            let source = format!(
+                "struct Foo {{ {fields} }}\npub fn leaf(x: Foo) -> U32 ! {{}} {{ x.x }}\n\
+                 fn f(x: Foo) -> U32 ! {{}} {{ leaf(x) + leaf(x) }}\n"
+            );
+            check_hashes(&source, &[("leaf", leaf), ("f", f)])?;
+        }
+        check_hashes("fn f(x: U32) -> U32 ! {} { missing(x) }\n", &[("f", "")])?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;

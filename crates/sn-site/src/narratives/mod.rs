@@ -66,6 +66,7 @@ macro_rules! rec {
 }
 
 mod early;
+mod mid;
 mod recent;
 
 pub const EXPECTED_FLAGSHIP_COUNT: usize = 54;
@@ -216,6 +217,7 @@ pub fn all_narratives() -> impl Iterator<Item = &'static GameNarrativeRecord> {
     ARCADE_NARRATIVES
         .iter()
         .chain(early::FLAGSHIP_EARLY.iter())
+        .chain(mid::FLAGSHIP_MID.iter())
         .chain(recent::FLAGSHIP_RECENT.iter())
 }
 

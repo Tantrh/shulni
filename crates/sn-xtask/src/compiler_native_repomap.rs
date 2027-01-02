@@ -27,7 +27,7 @@ pub(crate) const REPOMAP_C_SRC: &str = concat!(
     "    int is_pub;\n",
     "    uint64_t score;\n",
     "    char dep_env_hash[16];\n",
-    "    char sig[512];\n",
+    "    S0FxBuf sig;\n",
     "    char callees[S0_RM_MAX_CALLEES][S0_MAX_STEM];\n",
     "    size_t callee_cnt;\n",
     "} S0RmSym;\n",
@@ -486,21 +486,103 @@ done:
     "    dst[i] = '\\0';\n",
     "}\n",
     "\n",
-    "static void s0_rm_rel_path(const char *root, const char *path, char *out, size_t cap) {\n",
-    "    char rpos[S0_MAX_PATH], ppos[S0_MAX_PATH];\n",
-    "    size_t rl = 0u;\n",
-    "    s0_rm_to_posix(root, rpos, sizeof(rpos));\n",
-    "    s0_rm_to_posix(path, ppos, sizeof(ppos));\n",
-    "    rl = strlen(rpos);\n",
-    "    while (rl > 1u && rpos[rl - 1u] == '/') rpos[--rl] = '\\0';\n",
-    "    if (rl > 0u && strncmp(ppos, rpos, rl) == 0 && (ppos[rl] == '/' || (rl == 1u && rpos[0] == '/'))) {\n",
-    "        const char *sub = (ppos[rl] == '/') ? (ppos + rl + 1u) : (ppos + rl);\n",
-    "        s0_copy_str(out, cap, sub[0] ? sub : ppos);\n",
-    "        return;\n",
-    "    }\n",
-    "    s0_copy_str(out, cap, ppos);\n",
-    "}\n",
-    "\n",
+    r#"
+static void s0_rm_free_state(S0RmState *st) {
+    size_t i;
+    s0_rm_free_strs(st->files, st->file_cnt);
+    s0_rm_free_strs(st->degraded, st->deg_cnt);
+    for (i = 0; i < st->sym_cnt; ++i) s0_fx_buf_free(&st->syms[i].sig);
+    free(st->syms);
+}
+
+/* Only compare normalized identities. Keep the original nofollow path for I/O. */
+static int s0_rm_absolute(const char *path, char *out) {
+#ifdef _WIN32
+    DWORD n = GetFullPathNameA(path, S0_MAX_PATH, out, NULL);
+    DWORD i;
+    if (!n || n >= S0_MAX_PATH) return 0;
+    for (i = 0; i < n; ++i) if (out[i] == '\\') out[i] = '/';
+#else
+    size_t len = 1u;
+    out[0] = '/';
+    if (*path != '/') {
+        if (!getcwd(out, S0_MAX_PATH)) return 0;
+        len = strlen(out);
+    }
+    while (*path) {
+        size_t n;
+        while (*path == '/') ++path;
+        n = strcspn(path, "/");
+        if (n == 2 && !memcmp(path, "..", 2)) {
+            while (len > 1 && out[len-1] != '/') --len;
+            if (len > 1) --len;
+        } else if (n && (n != 1 || *path != '.')) {
+            if (len + n + (len > 1) >= S0_MAX_PATH) return 0;
+            if (len > 1) out[len++] = '/';
+            memcpy(out + len, path, n);
+            len += n;
+            out[len] = '\0';
+            if (s0_is_system_root_symlink(out)) {
+                if (len + 8u >= S0_MAX_PATH) return 0;
+                memmove(out + 8, out, len);
+                memcpy(out, "/private", 8);
+                len += 8;
+            }
+        }
+        path += n;
+    }
+    out[len] = '\0';
+#endif
+    return 1;
+}
+
+static int s0_rm_set_root(const char *path, char *root) {
+    char parent[S0_MAX_PATH];
+    if (s0_check_path_nofollow(path, 1)) return s0_rm_absolute(path, root);
+    if (!s0_check_path_nofollow(path, 0)) return 0;
+    s0_parent_dir(path, parent, sizeof(parent));
+    return s0_rm_absolute(parent, root);
+}
+
+static void s0_rm_rel_path(const char *root, const char *path, char *out, size_t cap) {
+    char abs_path[S0_MAX_PATH];
+    size_t rl = strlen(root);
+    if (rl && s0_rm_absolute(path, abs_path) && !strncmp(abs_path, root, rl) &&
+        (abs_path[rl] == '/' || root[rl-1] == '/')) {
+        s0_copy_str(out, cap, abs_path + rl + (abs_path[rl] == '/'));
+    } else {
+        s0_rm_to_posix(path, out, cap);
+    }
+}
+
+typedef struct { char *path; char rel[S0_MAX_PATH]; } S0RmFile;
+
+static int s0_rm_cmp_file(const void *lhs, const void *rhs) {
+    const S0RmFile *a = lhs, *b = rhs;
+    int cmp = strcmp(a->rel, b->rel);
+    return cmp ? cmp : strcmp(a->path, b->path);
+}
+
+static int s0_rm_dedup(const char *root, S0RmState *st) {
+    size_t i, w = 0;
+    S0RmFile *files;
+    if (st->file_cnt < 2) return 1;
+    files = calloc(st->file_cnt, sizeof(*files));
+    if (!files) return 0;
+    for (i = 0; i < st->file_cnt; ++i) {
+        files[i].path = st->files[i];
+        s0_rm_rel_path(root, files[i].path, files[i].rel, sizeof(files[i].rel));
+    }
+    qsort(files, st->file_cnt, sizeof(*files), s0_rm_cmp_file);
+    for (i = 0; i < st->file_cnt; ++i) {
+        if (i && !strcmp(files[i-1].rel, files[i].rel)) free(files[i].path);
+        else st->files[w++] = files[i].path;
+    }
+    st->file_cnt = w;
+    free(files);
+    return 1;
+}
+"#,
     "static int s0_rm_walk_dir(const char *dir, size_t depth, size_t *visited, S0RmState *st) {\n",
     "    char **entries = NULL;\n",
     "    size_t ecnt = 0u, ecap = 0u, i = 0u;\n",
@@ -581,27 +663,36 @@ done:
     "    }\n",
     "}\n",
     "\n",
-    "static void s0_rm_format_sig(const S0WItem *it, char *out, size_t cap) {\n",
-    "    S0StrBuf sb;\n",
-    "    char eff_sorted[128];\n",
-    "    size_t i = 0u;\n",
-    "    sb.data = out; sb.len = 0u; sb.cap = cap; out[0] = '\\0';\n",
-    "    if (it->is_pub) (void)s0_sb_puts(&sb, \"pub \");\n",
-    "    (void)s0_sb_puts(&sb, \"fn \");\n",
-    "    (void)s0_sb_puts(&sb, it->name);\n",
-    "    (void)s0_sb_puts(&sb, \"(\");\n",
-    "    for (i = 0u; i < it->param_base_cnt && i < 8u; ++i) {\n",
-    "        if (i > 0u) (void)s0_sb_puts(&sb, \", \");\n",
-    "        (void)s0_sb_puts(&sb, it->param_specs[i]);\n",
-    "    }\n",
-    "    (void)s0_sb_puts(&sb, \") -> \");\n",
-    "    (void)s0_sb_puts(&sb, it->ret_raw[0] ? it->ret_raw : \"Unit\");\n",
-    "    (void)s0_sb_puts(&sb, \" ! {\");\n",
-    "    s0_rm_sort_effs(it->eff_str, eff_sorted, sizeof(eff_sorted));\n",
-    "    (void)s0_sb_puts(&sb, eff_sorted);\n",
-    "    (void)s0_sb_puts(&sb, \"}\");\n",
-    "}\n",
-    "\n",
+    r#"
+/* The worker caches only the first eight parameters for hover queries.
+ * Render the complete source span for repo-map, without fixed-size copies. */
+static int s0_rm_format_sig(const char *src, const S0WItem *it, S0FxBuf *sb) {
+    char eff_sorted[128];
+    size_t p = it->params_start, end = it->params_end;
+    int space = 0, comma = 0;
+    if ((it->is_pub && !s0_fx_puts(sb, "pub ")) || !s0_fx_puts(sb, "fn ") ||
+        !s0_fx_puts(sb, it->name) || !s0_fx_puts(sb, "(")) return 0;
+    while (p < end) {
+        size_t next = s0_skip_comment_or_str(src, end, p);
+        char c = src[p];
+        if (next != p) { p = next; continue; }
+        ++p;
+        if (isspace((unsigned char)c)) { space = 1; continue; }
+        if (c == ',') { comma = 1; continue; }
+        if (comma) {
+            if (!s0_fx_puts(sb, ", ")) return 0;
+            comma = 0;
+        } else if (space && c != ':' && sb->data[sb->len-1] != '(') {
+            if (!s0_fx_puts(sb, " ")) return 0;
+        }
+        if (!s0_fx_put_mem(sb, &c, 1)) return 0;
+        space = c == ':';
+    }
+    s0_rm_sort_effs(it->eff_str, eff_sorted, sizeof(eff_sorted));
+    return s0_fx_puts(sb, ") -> ") && s0_fx_puts(sb, it->ret_raw[0] ? it->ret_raw : "Unit") &&
+        s0_fx_puts(sb, " ! {") && s0_fx_puts(sb, eff_sorted) && s0_fx_puts(sb, "}");
+}
+"#,
     "static void s0_rm_collect_callees(const char *text, const S0WItem *fn, S0RmSym *sym) {\n",
     "    size_t p = fn->body_start;\n",
     "    if (!fn->has_body) return;\n",
@@ -725,7 +816,7 @@ done:
     "            if (!s0_rm_sanitize_put(out, cur, 0) || !s0_fx_puts(out, \":\\n\")) return 0;\n",
     "        }\n",
     "        if (!s0_fx_puts(out, \"  \") || !s0_rm_sanitize_put(out, s->handle, 0) ||\n",
-    "            !s0_fx_puts(out, \" \") || !s0_rm_sanitize_put(out, s->sig, 0) ||\n",
+    "            !s0_fx_puts(out, \" \") || !s0_rm_sanitize_put(out, s->sig.data, 0) ||\n",
     "            !s0_fx_puts(out, \" [rank=\") || !s0_fx_put_u64(out, s->score) || !s0_fx_puts(out, \"]\\n\")) return 0;\n",
     "    }\n",
     "    if (omit > 0u) {\n",
@@ -757,7 +848,7 @@ done:
     "            !s0_fx_puts(out, \",\\\"is_pub\\\":\") || !s0_fx_puts(out, s->is_pub ? \"true\" : \"false\") ||\n",
     "            !s0_fx_puts(out, \",\\\"score\\\":\") || !s0_fx_put_u64(out, s->score) ||\n",
     "            !s0_fx_puts(out, \",\\\"dep_env_hash\\\":\") || !s0_rm_sanitize_put(out, s->dep_env_hash, 1) ||\n",
-    "            !s0_fx_puts(out, \",\\\"sig\\\":\") || !s0_rm_sanitize_put(out, s->sig, 1) ||\n",
+    "            !s0_fx_puts(out, \",\\\"sig\\\":\") || !s0_rm_sanitize_put(out, s->sig.data, 1) ||\n",
     "            !s0_fx_puts(out, \"}\")) return 0;\n",
     "    }\n",
     "    return s0_fx_puts(out, \"]}\\n\");\n",
@@ -794,9 +885,7 @@ done:
     "        }\n",
     "    }\n",
     "    if (in_cnt == 0u) return 3;\n",
-    "    if (s0_check_path_nofollow(inputs[0], 1)) s0_copy_str(root, sizeof(root), inputs[0]);\n",
-    "    else if (s0_check_path_nofollow(inputs[0], 0)) s0_parent_dir(inputs[0], root, sizeof(root));\n",
-    "    else return 3;\n",
+    "    if (!s0_rm_set_root(inputs[0], root)) return 3;\n",
     "    for (i = 0; (size_t)i < in_cnt; ++i) {\n",
     "        const char *p = inputs[i];\n",
     "        if (s0_check_path_nofollow(p, 1)) {\n",
@@ -808,15 +897,7 @@ done:
     "            } else if (!s0_rm_push_str(&st.files, &st.file_cnt, &st.file_cap, p)) { rc = 3; goto cleanup; }\n",
     "        } else { rc = 3; goto cleanup; }\n",
     "    }\n",
-    "    if (st.file_cnt > 1u) {\n",
-    "        size_t w = 0u;\n",
-    "        qsort(st.files, st.file_cnt, sizeof(char *), s0_rm_cmp_cstr);\n",
-    "        for (i = 0; (size_t)i < st.file_cnt; ++i) {\n",
-    "            if (w == 0u || strcmp(st.files[i], st.files[w - 1u]) != 0) st.files[w++] = st.files[i];\n",
-    "            else free(st.files[i]);\n",
-    "        }\n",
-    "        st.file_cnt = w;\n",
-    "    }\n",
+    "    if (!s0_rm_dedup(root, &st)) { rc = 3; goto cleanup; }\n",
     "    for (i = 0; (size_t)i < seed_cnt; ++i) {\n",
     "        char *buf = (char *)malloc(S0_MAX_PATH);\n",
     "        if (!buf) { rc = 3; goto cleanup; }\n",
@@ -861,7 +942,7 @@ done:
     "            ++fn_idx;\n",
     "            s0_copy_str(sym->name, sizeof(sym->name), it->name);\n",
     "            sym->is_pub = it->is_pub;\n",
-    "            s0_rm_format_sig(it, sym->sig, sizeof(sym->sig));\n",
+    "            if (!s0_rm_format_sig(src, it, &sym->sig)) { free(mod.items); free(mod.impls); free(src); rc = 3; goto cleanup; }\n",
     "            s0_rm_collect_callees(src, it, sym);\n",
     "        }\n",
     "        if (json && fn_idx && status == S0_RM_CHECKED) s0_rm_dep_hashes(src, slen, ast, st.syms + st.sym_cnt - fn_idx, fn_idx);\n",
@@ -895,9 +976,7 @@ done:
     "    free(ast);\n",
     "    s0_fx_buf_free(&out);\n",
     "    for (i = 0; (size_t)i < seed_rel_cnt; ++i) free(seed_rels[i]);\n",
-    "    s0_rm_free_strs(st.files, st.file_cnt);\n",
-    "    s0_rm_free_strs(st.degraded, st.deg_cnt);\n",
-    "    free(st.syms);\n",
+    "    s0_rm_free_state(&st);\n",
     "    return rc;\n",
     "}\n",
     "\n",
@@ -996,6 +1075,61 @@ pub(crate) fn smoke_test_native_repomap(repo_root: &Path, bin_path: &Path) -> Re
                 seed_flag.status.code()
             ));
         }
+        // Path aliases must share one ranking identity, including seed paths.
+        let samples = tmp.join("samples");
+        crate::ensure_safe_dir_nofollow(&samples)?;
+        let core = samples.join("core.sn");
+        let nine =
+            "pub fn nine(a: U8, b: U8, c: U8, d: U8, e: U8, f: U8, g: U8, h: U8, i: U8) -> U8 ! {}";
+        crate::write_atomic_nofollow(&core, format!("{nine} {{ i }}\n").as_bytes())?;
+        let map_bin = std::path::absolute(bin_path).map_err(|e| e.to_string())?;
+        let map = |args: &[&str]| -> Result<String, String> {
+            let result = Command::new(&map_bin)
+                .current_dir(&tmp)
+                .arg("repo-map")
+                .args(args)
+                .output()
+                .map_err(|e| format!("Failed spawning repo-map with aliases: {e}"))?;
+            if !result.status.success() {
+                return Err(format!("repo-map {args:?} failed: {:?}", result.status));
+            }
+            Ok(String::from_utf8_lossy(&result.stdout).into_owned())
+        };
+        let single = map(&["--json", "samples/core.sn"])?;
+        let aliases = map(&[
+            "--json",
+            "samples/core.sn",
+            "./samples/core.sn",
+            "samples/./core.sn",
+            &core.to_string_lossy(),
+        ])?;
+        if single != aliases || !single.contains(nine) || !map(&["samples"])?.contains(nine) {
+            return Err(format!("repo-map signature or alias mismatch: {aliases}"));
+        }
+        crate::write_atomic_nofollow(
+            &samples.join("other.sn"),
+            b"pub fn other() -> U8 ! {} { 1 }\n",
+        )?;
+        if map(&[
+            "--json",
+            "--seed",
+            "./samples/other.sn",
+            "samples",
+            "./samples/core.sn",
+        ])? != map(&["--json", "--seed", "samples/other.sn", "./samples"])?
+        {
+            return Err("repo-map seed rank changed with path aliases".to_owned());
+        }
+        let params = (0..12)
+            .map(|i| format!("an_extended_name_that_uses_more_than_forty_bytes_{i}: U8"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let long = format!("pub fn many({params}) -> U8 ! {{}}");
+        crate::write_atomic_nofollow(&core, format!("{long} {{ 0 }}\n").as_bytes())?;
+        if !map(&["--json", "samples/core.sn"])?.contains(&long) {
+            return Err("repo-map truncated a signature longer than 512 bytes".to_owned());
+        }
+        fs::remove_dir_all(&samples).map_err(|e| e.to_string())?;
         // Compare Rust repo-map vectors by symbol, independently of ranking.
         let check_hashes = |source: &str, expected: &[(&str, &str)]| -> Result<(), String> {
             crate::write_atomic_nofollow(&a_sn, source.as_bytes())?;
